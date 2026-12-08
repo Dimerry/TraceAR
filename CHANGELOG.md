@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-photon.1] — 2026-12-08
+
+### Added
+
+- **Duplicate-target suppression** in `tracear-core` (new
+  `DuplicateConfig`). When two markers are visible in the same image region
+  (intersection / smaller quad area ≥ 0.5, scale ratio 0.5–2.0), only the
+  best-scoring one is reported. The previously visible target gets a 0.15
+  hysteresis bonus so the choice does not flicker. Suppressed targets keep
+  their tracker state and take over immediately when the winner is lost.
+  Applies to both `Pipeline::process` and `Pipeline::detect_only`.
+  [Photon patch: fixes two similar photos playing as misaligned overlays.]
+
 ## [0.3.0-photon.1] — 2026-12-08
 
 First release of the maintained fork used by PhotonCamera and ar-portrait.
