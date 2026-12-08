@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2-photon.1] — 2026-12-08
+
+### Added
+
+- **Focal lock API.** `Session::set_focal_ratio` / `clear_focal_ratio` (and
+  `Engine::set_focal_ratio` in the wasm wrapper) freeze the focal estimate at a
+  known value, e.g. the camera's hardware intrinsics times the current zoom.
+  While locked, homography observations are ignored; clearing resumes
+  self-calibration. This lets clients follow user zoom deterministically
+  instead of letting a multi-target median step and rescale every overlay.
+
 ## [0.4.1-photon.1] — 2026-12-08
 
 ### Fixed

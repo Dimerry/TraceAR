@@ -152,6 +152,17 @@ impl Engine {
         self.session.pipeline.schedule.max_tracked = n as usize;
     }
 
+    /// Freeze the focal estimate at `ratio` (f / long side), e.g. from the
+    /// camera's hardware intrinsics and current zoom. `ratio <= 0` resumes
+    /// self-calibration.
+    pub fn set_focal_ratio(&mut self, ratio: f64) {
+        if ratio > 0.0 {
+            self.session.set_focal_ratio(ratio);
+        } else {
+            self.session.clear_focal_ratio();
+        }
+    }
+
     /// Drop all tracking/filter state (e.g. when the camera stops).
     pub fn reset(&mut self) {
         self.session.reset();
