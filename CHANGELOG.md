@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0-photon.1] — 2026-12-08
+
+First release of the maintained fork used by PhotonCamera and ar-portrait.
+
+Fork base: upstream `36e7694` (0.2.1). See `UPSTREAM.md`.
+
+### Added
+
+- **Fair priority scheduling** in `tracear-core`: recently lost targets are
+  retried round-robin with `DetectSchedule::priority_attempts` (default 2)
+  instead of always serving the lowest marker indices. Cold-target
+  round-robin is unchanged. Covered by unit tests.
+
+### Changed
+
+- Repository trimmed to the engine, the wasm wrapper and the TypeScript SDK;
+  the demo/compare/docs applications and the Pages deployment were removed.
+- SDK package renamed to `@dimerry/tracear-sdk` for the maintained fork.
+
 ## [0.2.1] — 2026-08-29
 
 Steadiness release for multi-target sessions, driven by the first production

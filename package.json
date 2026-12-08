@@ -1,12 +1,10 @@
 {
-  "name": "tracear-monorepo",
+  "name": "tracear",
   "private": true,
   "version": "0.0.0",
-  "description": "Monorepo for Tracear — high-performance web image tracking engine",
+  "description": "Maintained TraceAR fork: shared Rust core plus thin wasm/TypeScript wrappers",
   "workspaces": [
-    "packages/*",
-    "apps/*",
-    "bench"
+    "packages/*"
   ],
   "overrides": {
     "canvas": "npm:empty-npm-package@1.0.0"
@@ -14,11 +12,7 @@
   "scripts": {
     "test:core": "cd core && cargo test",
     "build:wasm": "wasm-pack build core/tracear-wasm --release --target web --no-pack --out-dir ../../packages/tracear/src/wasm",
-    "build:sdk": "npm run build --workspace @tracear/sdk",
-    "demo": "npm run dev --workspace tracear-demo",
-    "compare": "npm run dev --workspace tracear-compare",
-    "docs": "npm run dev --workspace tracear-docs",
-    "build:docs": "npm run build --workspace tracear-docs"
+    "build:sdk": "npm run build --workspace @dimerry/tracear-sdk"
   },
   "license": "MIT"
 }

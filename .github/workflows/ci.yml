@@ -38,15 +38,10 @@ jobs:
         # author's platform binaries into the lock (npm/cli#4828). mind-ar's
         # native canvas dep is overridden to an empty package at the root,
         # so a full install is safe on Linux too.
-        run: |
-          rm -f package-lock.json
-          npm install
+        run: npm install
 
       - name: SDK dist build (type-check + size budget)
         run: npm run build:sdk
-
-      - name: Demo build (consumes dist)
-        run: npm run build --workspace tracear-demo
 
       - name: CLI smoke test
         run: |

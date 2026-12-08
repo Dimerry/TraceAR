@@ -1,11 +1,8 @@
 name: Release
 
-# Publishes @tracear/sdk to npm with provenance when a GitHub release is
-# published (tag format: vX.Y.Z). Auth: npm Trusted Publisher (OIDC) — the
-# package on npmjs.com trusts this repo's release.yml workflow directly, so
-# no token or secret is involved (requires npm >= 11.5, hence the upgrade
-# step). workflow_dispatch runs skip the tag check and publish package.json's
-# current version.
+# Builds the web SDK and attaches the versioned tarball (+ sha256) to the
+# GitHub release. Both clients consume these artifacts; nothing is published
+# to npm from this fork.
 
 on:
   release:
@@ -13,24 +10,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
-  id-token: write # npm provenance
+  contents: write
 
 jobs:
-  publish:
+  package:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-
-      - name: Tag must match package version
-        if: github.event_name == 'release'
-        run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          PKG=$(node -p "require('./packages/tracear/package.json').version")
-          if [ "$TAG" != "$PKG" ]; then
-            echo "Release tag v$TAG does not match package version $PKG" >&2
-            exit 1
-          fi
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -51,20 +37,34 @@ jobs:
         with:
           node-version: 22
 
-      - name: Upgrade npm (OIDC trusted publishing needs >= 11.5)
-        run: npm install -g npm@latest
-
       - name: Build WASM
         run: wasm-pack build core/tracear-wasm --release --target web --no-pack --out-dir ../../packages/tracear/src/wasm
 
       - name: npm install
-        # Fresh resolve on the runner (npm/cli#4828) — same as ci.yml.
-        run: |
-          rm -f package-lock.json
-          npm install
+        run: npm install
 
-      - name: SDK dist build (type-check + size budget)
+      - name: Build SDK
         run: npm run build:sdk
 
-      - name: Publish to npm
-        run: npm publish --workspace @tracear/sdk --provenance --access public
+      - name: Package SDK
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${{ github.event.release.tag_name }}" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          fi
+          OUT="tracear-sdk-${TAG}"
+          mkdir -p "release/${OUT}"
+          cp -R packages/tracear/dist "release/${OUT}/dist"
+          cp packages/tracear/package.json packages/tracear/README.md "release/${OUT}/"
+          cp LICENSE UPSTREAM.md CHANGELOG.md "release/${OUT}/"
+          echo "${TAG}" > "release/${OUT}/VERSION"
+          tar -C release -czf "${OUT}.tar.gz" "${OUT}"
+          sha256sum "${OUT}.tar.gz" > "${OUT}.tar.gz.sha256"
+          ls -l "${OUT}.tar.gz" "${OUT}.tar.gz.sha256"
+
+      - name: Upload release assets
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" tracear-sdk-*.tar.gz tracear-sdk-*.tar.gz.sha256 --clobber

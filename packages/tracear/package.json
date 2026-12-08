@@ -1,17 +1,16 @@
 {
-  "name": "@tracear/sdk",
-  "version": "0.2.1",
-  "description": "High-performance, jitter-free image tracking for the mobile web — a WASM+SIMD AR engine",
+  "name": "@dimerry/tracear-sdk",
+  "version": "0.3.0-photon.1",
+  "description": "Maintained TraceAR SDK fork used by PhotonCamera and ar-portrait",
   "type": "module",
   "license": "MIT",
-  "author": "Ahmet Güleş",
+  "author": "TraceAR contributors",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CagKebabi/TraceAR.git"
+    "url": "git+https://github.com/Dimerry/TraceAR.git"
   },
-  "homepage": "https://cagkebabi.github.io/TraceAR/",
-  "bugs": "https://github.com/CagKebabi/TraceAR/issues",
-  "keywords": ["ar", "webar", "image-tracking", "augmented-reality", "wasm", "computer-vision", "three", "mindar-alternative"],
+  "bugs": "https://github.com/Dimerry/TraceAR/issues",
+  "keywords": ["ar", "webar", "image-tracking", "augmented-reality", "wasm", "computer-vision", "three"],
   "sideEffects": false,
   "exports": {
     ".": {
