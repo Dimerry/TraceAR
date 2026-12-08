@@ -1,7 +1,7 @@
 # TraceAR (maintained fork)
 
 This repository is the shared TraceAR upstream for
-[PhotonCamera](https://github.com/Dimerry/PhotonCamera-ar-portrait) and
+[PhotonCamera-ar-portrait](https://github.com/Dimerry/PhotonCamera-ar-portrait) and
 [ar-portrait](https://github.com/Dimerry/ar-portrait). It is a fork of
 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR) (MIT), trimmed to the
 engine core and the thin platform wrappers that both clients need.
