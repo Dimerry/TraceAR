@@ -1,6 +1,6 @@
 {
   "name": "@dimerry/tracear-sdk",
-  "version": "0.4.0-photon.1",
+  "version": "0.4.1-photon.1",
   "description": "Maintained TraceAR SDK fork used by PhotonCamera and ar-portrait",
   "type": "module",
   "license": "MIT",

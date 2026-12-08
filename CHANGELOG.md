@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1-photon.1] — 2026-12-08
+
+### Fixed
+
+- **Sticky duplicate lock.** Once a marker was hidden behind a visible
+  duplicate, one noisy frame that projected its quad elsewhere released it.
+  Clients then held the duplicate's video for their own timeout, which showed
+  up as a large one-frame overlay flash. The lock now follows the owner chain
+  and is released only when the owner is no longer present.
+- **Suppressed duplicates no longer occupy `max_tracked` slots.** The
+  detection budget counts only visible targets, so a duplicate pair cannot
+  block a genuinely different target from being acquired.
+
 ## [0.4.0-photon.1] — 2026-12-08
 
 ### Added
