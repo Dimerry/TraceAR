@@ -5,7 +5,7 @@
 use crate::filter::{FilteredPose, PoseFilter, PoseFilterConfig};
 use crate::image::GrayImage;
 use crate::marker::CompiledMarker;
-use crate::pipeline::{MatchRecord, Pipeline, PipelineResult};
+use crate::pipeline::{DetectionRecord, MatchRecord, Pipeline, PipelineResult};
 use crate::pose::{
     estimate_pose, marker_from_object, FocalEstimator, Intrinsics, Pose, DEFAULT_FOCAL_RATIO,
 };
@@ -130,6 +130,31 @@ impl Session {
     pub fn process(&mut self, frame: &GrayImage, t_ms: f64) -> Vec<SessionResult> {
         self.process_begin(frame, t_ms);
         self.process_end_cpu()
+    }
+
+    /// Tracking-only frame for the two-worker architecture. Does not extract
+    /// frame features; [`pipeline.last_detect_indices`](Pipeline) lists the
+    /// markers an external detector worker should attempt. Detections come
+    /// back through [`apply_detections`](Self::apply_detections) and become
+    /// visible on the next tracking frame.
+    pub fn process_tracking(&mut self, frame: &GrayImage, t_ms: f64) -> Vec<SessionResult> {
+        self.pending_t = t_ms;
+        self.pending_w = frame.w;
+        self.pending_h = frame.h;
+        let results = self.pipeline.process_tracking(frame, t_ms);
+        self.finish_results(results)
+    }
+
+    /// Apply detections computed by an external detector worker. `t_ms` is
+    /// the capture timestamp of the frame the detector saw. Pose/filtering
+    /// are intentionally not run here: the next tracking frame computes them
+    /// at the current time, avoiding out-of-order filter timestamps.
+    pub fn apply_detections(&mut self, t_ms: f64, records: &[DetectionRecord]) {
+        for index in self.pipeline.apply_detections(t_ms, records) {
+            if let Some(state) = self.states.get_mut(index as usize) {
+                state.misses = 0;
+            }
+        }
     }
 
     /// Phase A of a frame; see [`process_end`](Self::process_end).

@@ -182,6 +182,39 @@ fn survives_jerky_motion_with_blur_and_exposure() {
 /// and the frame after that arrives quickly, so a uniform-spacing velocity
 /// prediction would overshoot ~5x. Tracking must stick through all of it.
 #[test]
+#[test]
+fn external_detection_worker_acquires_and_tracks() {
+    let marker_img = synthetic::textured_image(320, 320, 7);
+    let mut tracking = Pipeline::new();
+    tracking.add_marker(compile_marker(&marker_img, &CompileConfig::default()));
+    let mut detector = Pipeline::new();
+    detector.add_marker(compile_marker(&marker_img, &CompileConfig::default()));
+    let h_gt = synthetic::trajectory_homography(320.0, 320.0, 640.0, 480.0, 0.4);
+    let bg = synthetic::textured_image(640, 480, 42);
+
+    let frame0 = render(&marker_img, &bg, &h_gt, 1000);
+    let res = &tracking.process_tracking(&frame0, 0.0)[0];
+    assert_eq!(res.status, MarkerStatus::NotFound);
+    let attempts = tracking.last_detect_indices.clone();
+    assert_eq!(attempts, vec![0], "the lost marker should be scheduled");
+
+    let detections = detector.detect_frame(&frame0, &attempts);
+    assert!(!detections.is_empty(), "external detector found nothing");
+    tracking.apply_detections(0.0, &detections);
+
+    let frame1 = render(&marker_img, &bg, &h_gt, 1001);
+    let res = &tracking.process_tracking(&frame1, 33.0)[0];
+    assert_eq!(res.status, MarkerStatus::Tracked, "external detection did not hand off");
+
+    // Several more frames stay tracked, exactly like the single-worker path.
+    for f in 2..12u64 {
+        let frame = render(&marker_img, &bg, &h_gt, 1000 + f);
+        let res = &tracking.process_tracking(&frame, f as f64 * 33.0)[0];
+        assert_eq!(res.status, MarkerStatus::Tracked, "frame {f} lost the target");
+    }
+}
+
+#[test]
 fn handoff_survives_motion_jump_exposure_shift_and_variable_timing() {
     let marker_img = synthetic::textured_image(320, 320, 7);
     let mut pipeline = Pipeline::new();

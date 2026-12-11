@@ -22,6 +22,10 @@ export interface InitMessage {
   maxDetectPerFrame?: number;
   /** Max recently-lost markers retried per frame (within the budget). */
   priorityAttempts?: number;
+  /** Run detection in a second worker (default false). */
+  dualWorker?: boolean;
+  /** Long-side cap for the detection worker's frames (default 320). */
+  detectionProcessSize?: number;
 }
 
 /** Lock the focal ratio (f / long side), or resume self-calibration with null. */
@@ -54,6 +58,31 @@ export interface ReadyMessage {
   markerSizes: [number, number][];
   /** True when the WebGPU matcher is active (false = wasm CPU path). */
   gpu: boolean;
+  /** True when the caller requested the two-worker mode. */
+  dualWorker: boolean;
+}
+
+/** Actual worker mode after the detection worker either became ready or was
+ * disabled (initialization failed, crashed, or the frame path is unsupported). */
+export interface WorkerModeMessage {
+  type: "workerMode";
+  mode: "single" | "dual";
+}
+
+/** Timing of one detection-worker job (including its frame readback). */
+export interface DetectionProcessedMessage {
+  type: "detectionProcessed";
+  ms: number;
+  timestamp: number;
+  requestId: number;
+  count: number;
+}
+
+/** The detection worker failed; the tracking worker is back on the single
+ * worker path. */
+export interface DetectionFallbackMessage {
+  type: "detectionFallback";
+  message: string;
 }
 
 /** The WebGPU matcher broke mid-session; the wasm path takes over. */
@@ -101,7 +130,10 @@ const post = (
     | FocalRatioMessage
     | ErrorMessage
     | FallbackMessage
-    | GpuFallbackMessage,
+    | GpuFallbackMessage
+    | WorkerModeMessage
+    | DetectionProcessedMessage
+    | DetectionFallbackMessage,
   transfer: Transferable[] = [],
 ) => (self as unknown as Worker).postMessage(msg, transfer);
 
@@ -126,6 +158,63 @@ let engine: Engine | null = null;
 // onmessage is async; a control message can arrive while init() is pending.
 // Keep only the latest request — it reflects the caller's final intent.
 let pendingFocal: SetFocalRatioMessage | null = null;
+
+// ---------------------------------------------------------------------------
+// Detection worker (two-worker mode).
+//
+// The tracking worker owns all state; this nested worker only runs feature
+// extraction + matching + RANSAC for the marker indices the scheduler picked.
+// It keeps only the newest request, so a slow detection never queues frames.
+// ---------------------------------------------------------------------------
+
+interface DetectInitMessage {
+  type: "init";
+  markers: ArrayBuffer[];
+  maxProcessSize: number;
+}
+interface DetectFrameMessage {
+  type: "detect";
+  /** Camera fast path. */
+  videoFrame?: VideoFrame;
+  /** Fallback path: RGBA at width x height. */
+  buf?: ArrayBuffer;
+  width?: number;
+  height?: number;
+  outWidth: number;
+  outHeight: number;
+  frameWidth: number;
+  frameHeight: number;
+  timestamp: number;
+  requestId: number;
+  attempts: Uint32Array;
+}
+interface DetectResetMessage {
+  type: "reset";
+}
+interface DetectResultMessage {
+  type: "detections";
+  requestId: number;
+  timestamp: number;
+  width: number;
+  height: number;
+  frameWidth: number;
+  frameHeight: number;
+  records: Float64Array;
+  ms: number;
+}
+interface DetectReadyMessage {
+  type: "ready";
+}
+interface DetectErrorMessage {
+  type: "error";
+  message: string;
+}
+
+let detectionWorker: Worker | null = null;
+let dualActive = false;
+let detectionProcessSize = 320;
+let detectionRequestId = 0;
+let lastAppliedDetection = 0;
 let canvas: OffscreenCanvas | null = null;
 let ctx: OffscreenCanvasRenderingContext2D | null = null;
 
@@ -453,10 +542,84 @@ function rgbaFromBitmap(bitmap: ImageBitmap, w: number, h: number): Uint8Array {
   return new Uint8Array(ctx.getImageData(0, 0, w, h).data.buffer);
 }
 
+function disableDetectionWorker(message?: string) {
+  if (detectionWorker) {
+    try {
+      detectionWorker.terminate();
+    } catch {
+      /* already gone */
+    }
+  }
+  detectionWorker = null;
+  dualActive = false;
+  if (message) post({ type: "detectionFallback", message });
+  post({ type: "workerMode", mode: "single" });
+}
+
+function startDetectionWorker(markers: ArrayBuffer[], maxProcessSize: number) {
+  detectionProcessSize = Math.max(160, Math.min(1280, Math.round(maxProcessSize)));
+  try {
+    const worker = new Worker(new URL("./detect-worker.ts", import.meta.url), {
+      type: "module",
+    });
+    detectionWorker = worker;
+    worker.onmessage = (
+      ev: MessageEvent<DetectReadyMessage | DetectResultMessage | DetectErrorMessage>,
+    ) => {
+      const msg = ev.data;
+      if (msg.type === "ready") {
+        dualActive = true;
+        post({ type: "workerMode", mode: "dual" });
+      } else if (msg.type === "detections") {
+        if (!dualActive || !engine) return;
+        if (msg.requestId <= lastAppliedDetection) return;
+        // A stale detection would teleport a target that has since moved.
+        if (performance.now() - msg.timestamp > 300) return;
+        lastAppliedDetection = msg.requestId;
+        try {
+          engine.apply_detections(
+            msg.records,
+            msg.width,
+            msg.height,
+            msg.frameWidth,
+            msg.frameHeight,
+            msg.timestamp,
+          );
+        } catch (e) {
+          disableDetectionWorker(e instanceof Error ? e.message : String(e));
+          return;
+        }
+        post({
+          type: "detectionProcessed",
+          ms: msg.ms,
+          timestamp: msg.timestamp,
+          requestId: msg.requestId,
+          count: msg.records.length / 12,
+        });
+      } else if (msg.type === "error") {
+        disableDetectionWorker(msg.message);
+      }
+    };
+    worker.onerror = (e) => disableDetectionWorker(e.message || "detection worker failed");
+    // The tracking engine already owns these buffers; the detector needs its
+    // own copies (markers are small, one-time init cost).
+    const copies = markers.map((b) => b.slice(0));
+    const init: DetectInitMessage = {
+      type: "init",
+      markers: copies,
+      maxProcessSize: detectionProcessSize,
+    };
+    worker.postMessage(init, copies);
+  } catch (e) {
+    disableDetectionWorker(e instanceof Error ? e.message : String(e));
+  }
+}
+
 self.onmessage = async (
   ev: MessageEvent<InitMessage | FrameMessage | SetFocalRatioMessage>,
 ) => {
   const msg = ev.data;
+  let forwardFrame: VideoFrame | null = null;
   try {
     if (msg.type === "init") {
       await init();
@@ -487,7 +650,9 @@ self.onmessage = async (
         });
         pendingFocal = null;
       }
-      if (msg.preferGpu !== false) {
+      // The detection worker owns detection; the tracking worker does not
+      // need the GPU in dual mode (the detector can grow a GPU path later).
+      if (msg.preferGpu !== false && !msg.dualWorker) {
         gpu = await initGpu();
       }
       const markerSizes: [number, number][] = [];
@@ -505,7 +670,15 @@ self.onmessage = async (
           markerSizes.push([size[0], size[1]]);
         }
       }
-      post({ type: "ready", markerSizes, gpu: gpu !== null && gpu !== undefined });
+      if (msg.dualWorker) {
+        startDetectionWorker(msg.markers, msg.detectionProcessSize ?? 320);
+      }
+      post({
+        type: "ready",
+        markerSizes,
+        gpu: gpu !== null && gpu !== undefined,
+        dualWorker: msg.dualWorker === true,
+      });
     } else if (msg.type === "setFocalRatio") {
       if (!engine) {
         pendingFocal = msg;
@@ -547,12 +720,52 @@ self.onmessage = async (
           post({ type: "fallback" });
           return;
         }
+        // The detector needs its own reference to the same frame; clone is a
+        // cheap reference (the pixels stay shared). It is transferred to the
+        // detector after the tracking half consumes the original.
+        if (dualActive && msg.requestId === undefined) {
+          try {
+            forwardFrame = frame.clone();
+          } catch {
+            forwardFrame = null; // fall back to in-worker detection
+          }
+        }
         const size = frame.allocationSize({ rect });
         const buf = new Uint8Array(size);
         const layout = await frame.copyTo(buf, { rect });
         frame.close();
         const y = buf.subarray(layout[0].offset);
-        if (gpu) {
+        if (forwardFrame) {
+          data = engine.process_tracking_yplane(
+            y,
+            layout[0].stride,
+            rect.width,
+            rect.height,
+            msg.width,
+            msg.height,
+            msg.timestamp,
+          );
+          const attempts = engine.last_detect_indices();
+          if (attempts.length && detectionWorker) {
+            const scale = Math.min(1, detectionProcessSize / Math.max(msg.width, msg.height));
+            const detW = Math.max(2, Math.round(msg.width * scale));
+            const detH = Math.max(2, Math.round(msg.height * scale));
+            const requestId = ++detectionRequestId;
+            const detectMsg: DetectFrameMessage = {
+              type: "detect",
+              videoFrame: forwardFrame,
+              outWidth: detW,
+              outHeight: detH,
+              frameWidth: msg.width,
+              frameHeight: msg.height,
+              timestamp: msg.timestamp,
+              requestId,
+              attempts: Uint32Array.from(attempts),
+            };
+            detectionWorker.postMessage(detectMsg, [forwardFrame]);
+            forwardFrame = null;
+          }
+        } else if (gpu) {
           engine.process_begin_yplane(
             y,
             layout[0].stride,
@@ -574,11 +787,39 @@ self.onmessage = async (
             msg.timestamp,
           );
         }
+        if (forwardFrame) {
+          forwardFrame.close();
+          forwardFrame = null;
+        }
       } else {
         const px = msg.bitmap ? rgbaFromBitmap(msg.bitmap, msg.width, msg.height) : new Uint8Array(msg.buf!);
         // Live frames run the stateful detect<->track pipeline; one-shot
         // requests (detectImage) must not disturb tracking state.
-        if (msg.requestId !== undefined) {
+        if (msg.requestId === undefined && dualActive) {
+          data = engine.process_tracking_rgba(px, msg.width, msg.height, msg.timestamp);
+          const attempts = engine.last_detect_indices();
+          if (attempts.length && detectionWorker) {
+            const scale = Math.min(1, detectionProcessSize / Math.max(msg.width, msg.height));
+            const detW = Math.max(2, Math.round(msg.width * scale));
+            const detH = Math.max(2, Math.round(msg.height * scale));
+            const requestId = ++detectionRequestId;
+            const copy = px.slice();
+            const detectMsg: DetectFrameMessage = {
+              type: "detect",
+              buf: copy.buffer,
+              width: msg.width,
+              height: msg.height,
+              outWidth: detW,
+              outHeight: detH,
+              frameWidth: msg.width,
+              frameHeight: msg.height,
+              timestamp: msg.timestamp,
+              requestId,
+              attempts: Uint32Array.from(attempts),
+            };
+            detectionWorker.postMessage(detectMsg, [copy.buffer]);
+          }
+        } else if (msg.requestId !== undefined) {
           data = engine.detect_rgba(px, msg.width, msg.height);
         } else if (gpu) {
           engine.process_begin_rgba(px, msg.width, msg.height, msg.timestamp);
@@ -603,6 +844,13 @@ self.onmessage = async (
     }
   } catch (e) {
     const frameMsg = msg as FrameMessage;
+    if (forwardFrame) {
+      try {
+        forwardFrame.close();
+      } catch {
+        /* already closed */
+      }
+    }
     if (frameMsg.videoFrame) {
       // copyTo/allocationSize not usable here — degrade to the bitmap path.
       try {

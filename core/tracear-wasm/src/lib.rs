@@ -3,8 +3,9 @@
 
 use tracear_core::brief::Descriptor;
 use tracear_core::image::GrayImage;
+use nalgebra::Matrix3;
 use tracear_core::marker::{compile_marker, CompileConfig, CompiledMarker};
-use tracear_core::pipeline::{MarkerStatus, MatchRecord};
+use tracear_core::pipeline::{DetectionRecord, MarkerStatus, MatchRecord, Pipeline};
 use tracear_core::session::{Session, SessionConfig, SessionResult};
 use wasm_bindgen::prelude::*;
 
@@ -100,6 +101,22 @@ fn encode_results(results: &[SessionResult], focal_ratio: f64, out: &mut Vec<f64
             _ => out.extend_from_slice(&[0.0; 23]),
         }
         out.push(focal_ratio);
+    }
+}
+
+/// Values per external detection: [marker, h00..h22, inliers, matches].
+pub const DETECTION_STRIDE: usize = 12;
+
+fn encode_detections(records: &[DetectionRecord], out: &mut Vec<f64>) {
+    for r in records {
+        out.push(r.marker as f64);
+        for row in 0..3 {
+            for col in 0..3 {
+                out.push(r.homography[(row, col)]);
+            }
+        }
+        out.push(r.inliers as f64);
+        out.push(r.matches as f64);
     }
 }
 
@@ -233,6 +250,111 @@ impl Engine {
         let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
         encode_results(&results, self.session.focal_ratio(), &mut out);
         Ok(out)
+    }
+
+    /// Tracking-only frame for the two-worker architecture: no frame-feature
+    /// extraction and no matching. Query `last_detect_indices` and hand those
+    /// markers to a detector worker; apply its results with `apply_detections`.
+    pub fn process_tracking_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        timestamp: f64,
+    ) -> Result<Vec<f64>, JsValue> {
+        let gray = rgba_to_gray(rgba, width as usize, height as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let results = self.session.process_tracking(&gray, timestamp);
+        let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
+        encode_results(&results, self.session.focal_ratio(), &mut out);
+        Ok(out)
+    }
+
+    /// Tracking-only from a VideoFrame Y plane; `out_width`/`out_height` is
+    /// the tracking process size. See [`process_tracking_rgba`](Self::process_tracking_rgba).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_tracking_yplane(
+        &mut self,
+        y: &[u8],
+        stride: u32,
+        width: u32,
+        height: u32,
+        out_width: u32,
+        out_height: u32,
+        timestamp: f64,
+    ) -> Result<Vec<f64>, JsValue> {
+        let gray = gray_from_y_plane(y, stride as usize, width as usize, height as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let gray = if gray.w == out_width as usize && gray.h == out_height as usize {
+            gray
+        } else {
+            gray.resize_area(out_width as usize, out_height as usize)
+        };
+        let results = self.session.process_tracking(&gray, timestamp);
+        let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
+        encode_results(&results, self.session.focal_ratio(), &mut out);
+        Ok(out)
+    }
+
+    /// Markers the tracking scheduler wants an external detector to attempt
+    /// on the frame just processed by `process_tracking_*`.
+    pub fn last_detect_indices(&self) -> Vec<u32> {
+        self.session
+            .pipeline
+            .last_detect_indices
+            .iter()
+            .map(|&i| i as u32)
+            .collect()
+    }
+
+    /// Apply external detections to the tracking state. Records are 12 f64
+    /// each ([marker, h00..h22, inliers, matches]) in the detector's pixel
+    /// space; they are rescaled to `frame_width`/`frame_height` (the tracking
+    /// process size). `timestamp` is the detector frame's capture time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_detections(
+        &mut self,
+        records: &[f64],
+        det_width: u32,
+        det_height: u32,
+        frame_width: u32,
+        frame_height: u32,
+        timestamp: f64,
+    ) -> Result<(), JsValue> {
+        if det_width == 0 || det_height == 0 || frame_width == 0 || frame_height == 0 {
+            return Err(JsValue::from_str("apply_detections: zero frame dimension"));
+        }
+        if records.len() % DETECTION_STRIDE != 0 {
+            return Err(JsValue::from_str("apply_detections: record buffer not a multiple of 12"));
+        }
+        let sx = frame_width as f64 / det_width as f64;
+        let sy = frame_height as f64 / det_height as f64;
+        let scale = Matrix3::new(sx, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 1.0);
+        let mut parsed = Vec::with_capacity(records.len() / DETECTION_STRIDE);
+        for c in records.chunks_exact(DETECTION_STRIDE) {
+            let marker = c[0];
+            if !(0.0..=(u32::MAX as f64)).contains(&marker) {
+                continue;
+            }
+            let h = Matrix3::new(
+                c[1], c[2], c[3],
+                c[4], c[5], c[6],
+                c[7], c[8], c[9],
+            );
+            if !h.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let inliers = c[10].max(0.0).min(u32::MAX as f64) as u32;
+            let matches = c[11].max(0.0).min(u32::MAX as f64) as u32;
+            parsed.push(DetectionRecord {
+                marker: marker as u32,
+                homography: scale * h,
+                inliers,
+                matches,
+            });
+        }
+        self.session.apply_detections(timestamp, &parsed);
+        Ok(())
     }
 
     /// Stateless one-shot detection (detectImage API): raw un-filtered pose,
@@ -372,6 +494,121 @@ impl Engine {
         let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
         encode_results(&results, self.session.focal_ratio(), &mut out);
         out
+    }
+}
+
+/// Stateless detector used by the second (detection) worker. It owns marker
+/// descriptors and the detector config only; no tracking, scheduling,
+/// filtering or duplicate suppression.
+#[wasm_bindgen]
+pub struct Detector {
+    pipeline: Pipeline,
+}
+
+impl Default for Detector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Detector {
+    fn detect_gray(&self, gray: &GrayImage, attempts: &[u32]) -> Vec<f64> {
+        let attempts: Vec<usize> = attempts.iter().map(|&i| i as usize).collect();
+        let records = self.pipeline.detect_frame(gray, &attempts);
+        let mut out = Vec::with_capacity(records.len() * DETECTION_STRIDE);
+        encode_detections(&records, &mut out);
+        out
+    }
+}
+
+#[wasm_bindgen]
+impl Detector {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Detector {
+        Detector { pipeline: Pipeline::new() }
+    }
+
+    pub fn add_marker(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
+        let marker = CompiledMarker::from_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
+        Ok(self.pipeline.add_marker(marker) as u32)
+    }
+
+    pub fn add_markers(&mut self, bytes: &[u8]) -> Result<Vec<u32>, JsValue> {
+        let markers =
+            tracear_core::marker::load_all(bytes).map_err(|e| JsValue::from_str(&e))?;
+        let mut indices = Vec::with_capacity(markers.len());
+        for marker in markers {
+            indices.push(self.pipeline.add_marker(marker) as u32);
+        }
+        Ok(indices)
+    }
+
+    pub fn marker_count(&self) -> u32 {
+        self.pipeline.marker_count() as u32
+    }
+
+    /// Detect the requested marker indices in an RGBA frame.
+    pub fn detect_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        attempts: &[u32],
+    ) -> Result<Vec<f64>, JsValue> {
+        let gray = rgba_to_gray(rgba, width as usize, height as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(self.detect_gray(&gray, attempts))
+    }
+
+    /// RGBA variant that area-downscales to the requested output size first
+    /// (used when the fast VideoFrame path is unavailable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn detect_rgba_scaled(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        out_width: u32,
+        out_height: u32,
+        attempts: &[u32],
+    ) -> Result<Vec<f64>, JsValue> {
+        if out_width == 0 || out_height == 0 {
+            return Err(JsValue::from_str("detect_rgba_scaled: zero output dimension"));
+        }
+        let gray = rgba_to_gray(rgba, width as usize, height as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let gray = if gray.w == out_width as usize && gray.h == out_height as usize {
+            gray
+        } else {
+            gray.resize_area(out_width as usize, out_height as usize)
+        };
+        Ok(self.detect_gray(&gray, attempts))
+    }
+
+    /// Detect the requested marker indices from a VideoFrame Y plane,
+    /// area-downscaled to `out_width` x `out_height`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn detect_yplane(
+        &self,
+        y: &[u8],
+        stride: u32,
+        width: u32,
+        height: u32,
+        out_width: u32,
+        out_height: u32,
+        attempts: &[u32],
+    ) -> Result<Vec<f64>, JsValue> {
+        if out_width == 0 || out_height == 0 {
+            return Err(JsValue::from_str("detect_yplane: zero output dimension"));
+        }
+        let gray = gray_from_y_plane(y, stride as usize, width as usize, height as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let gray = if gray.w == out_width as usize && gray.h == out_height as usize {
+            gray
+        } else {
+            gray.resize_area(out_width as usize, out_height as usize)
+        };
+        Ok(self.detect_gray(&gray, attempts))
     }
 }
 

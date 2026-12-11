@@ -23,6 +23,14 @@ rmSync(join(pkg, "dist", "wasm", ".gitignore"), { force: true });
 const indexPath = join(pkg, "dist", "index.js");
 writeFileSync(indexPath, readFileSync(indexPath, "utf8").replaceAll("./worker.ts", "./worker.js"));
 
+// The tracking worker spawns the detection worker with a relative URL; the
+// emitted artifact must point at the JS file just like the top-level worker.
+const workerPath = join(pkg, "dist", "worker.js");
+writeFileSync(
+  workerPath,
+  readFileSync(workerPath, "utf8").replaceAll("./detect-worker.ts", "./detect-worker.js"),
+);
+
 let total = 0;
 const walk = (dir, rel = "") => {
   for (const name of readdirSync(dir)) {

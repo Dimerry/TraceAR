@@ -14,6 +14,9 @@ import type {
   FallbackMessage,
   FocalRatioMessage,
   GpuFallbackMessage,
+  WorkerModeMessage,
+  DetectionProcessedMessage,
+  DetectionFallbackMessage,
 } from "./worker";
 import type { TracearErrorCode } from "./worker";
 
@@ -73,6 +76,12 @@ export interface TracearConfig {
   /** Max recently-lost markers retried per frame, within the budget
    * (default 2). */
   priorityAttempts?: number;
+  /** Run detection in a second worker so detection no longer blocks the
+   * per-frame tracker (default false while being validated). */
+  dualWorker?: boolean;
+  /** Long-side cap for the detection worker's frames (default 320). Lower is
+   * faster but reduces the inlier count on small/far targets. */
+  detectionProcessSize?: number;
 }
 
 /**
@@ -146,6 +155,16 @@ export type TracearEvents = {
   };
   /** The WebGPU matcher failed and the wasm path took over. */
   gpuFallback: { message: string };
+  /** The detection worker failed and the tracking worker is back on the
+   * single-worker path. */
+  detectionFallback: { message: string };
+  /** One detection-worker job completed (even if it found nothing). */
+  detectionProcessed: {
+    ms: number;
+    timestamp: number;
+    requestId: number;
+    count: number;
+  };
   /** Every processed frame (including frames where no target was found),
    * useful for latency diagnostics and benchmarks. */
   frameProcessed: { ms: number; timestamp: number; width: number; height: number };
@@ -184,6 +203,7 @@ export class Tracear {
   private focalRatioValue = 0;
   private focalLockedValue = false;
   private gpuBackend = false;
+  private workerModeValue: "single" | "dual" = "single";
   private lastProcessW = 0;
   private lastProcessH = 0;
 
@@ -205,7 +225,14 @@ export class Tracear {
     this.video.style.width = "100%";
     this.worker.onmessage = (
       ev: MessageEvent<
-        ResultMessage | ErrorMessage | FallbackMessage | FocalRatioMessage | GpuFallbackMessage
+        | ResultMessage
+        | ErrorMessage
+        | FallbackMessage
+        | FocalRatioMessage
+        | GpuFallbackMessage
+        | WorkerModeMessage
+        | DetectionProcessedMessage
+        | DetectionFallbackMessage
       >,
     ) => {
       if (ev.data.type === "result") {
@@ -227,6 +254,13 @@ export class Tracear {
       } else if (ev.data.type === "gpuFallback") {
         this.gpuBackend = false;
         this.emitter.emit("gpuFallback", { message: ev.data.message });
+      } else if (ev.data.type === "workerMode") {
+        this.workerModeValue = ev.data.mode;
+      } else if (ev.data.type === "detectionProcessed") {
+        this.emitter.emit("detectionProcessed", ev.data);
+      } else if (ev.data.type === "detectionFallback") {
+        this.workerModeValue = "single";
+        this.emitter.emit("detectionFallback", { message: ev.data.message });
       } else if (ev.data.type === "fallback") {
         // The VideoFrame fast path is unusable (format/API) — bitmaps next.
         this.useVideoFramePath = false;
@@ -273,6 +307,10 @@ export class Tracear {
         widths,
         maxTracked: config.maxTracked ?? 0,
         preferGpu: config.preferGpu ?? true,
+        dualWorker: config.dualWorker ?? false,
+        ...(config.detectionProcessSize !== undefined
+          ? { detectionProcessSize: config.detectionProcessSize }
+          : {}),
         ...(config.maxDetectPerFrame !== undefined
           ? { maxDetectPerFrame: config.maxDetectPerFrame }
           : {}),
@@ -442,6 +480,12 @@ export class Tracear {
   /** Matcher backend actually in use: WebGPU when available, else wasm. */
   get backend(): "webgpu" | "wasm" {
     return this.gpuBackend ? "webgpu" : "wasm";
+  }
+
+  /** Actual worker layout: "dual" once the detection worker is ready,
+   * otherwise "single" (including fallback after a detection-worker error). */
+  get workerMode(): "single" | "dual" {
+    return this.workerModeValue;
   }
 
   /**
