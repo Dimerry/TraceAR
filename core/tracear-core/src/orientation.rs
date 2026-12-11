@@ -3,18 +3,22 @@
 //! BRIEF descriptor rotation-invariant when the pattern is steered by it.
 
 use crate::image::GrayImage;
+use std::sync::OnceLock;
 
 pub const PATCH_RADIUS: i32 = 15;
 
-fn u_max_table() -> [i32; 16] {
-    let mut t = [0i32; 16];
-    let r2 = (PATCH_RADIUS * PATCH_RADIUS) as f64;
-    let mut v = 0usize;
-    while v <= PATCH_RADIUS as usize {
-        t[v] = ((r2 - (v * v) as f64).sqrt() + 0.5).floor() as i32;
-        v += 1;
-    }
-    t
+fn u_max_table() -> &'static [i32; 16] {
+    static TABLE: OnceLock<[i32; 16]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0i32; 16];
+        let r2 = (PATCH_RADIUS * PATCH_RADIUS) as f64;
+        let mut v = 0usize;
+        while v <= PATCH_RADIUS as usize {
+            t[v] = ((r2 - (v * v) as f64).sqrt() + 0.5).floor() as i32;
+            v += 1;
+        }
+        t
+    })
 }
 
 /// Caller must guarantee the patch fits: PATCH_RADIUS <= x,y < dim - PATCH_RADIUS.

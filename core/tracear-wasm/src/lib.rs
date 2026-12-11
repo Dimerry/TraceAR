@@ -359,7 +359,7 @@ impl Engine {
 
     /// Stateless one-shot detection (detectImage API): raw un-filtered pose,
     /// zero velocities. Same result layout.
-    pub fn detect_rgba(&self, rgba: &[u8], width: u32, height: u32) -> Result<Vec<f64>, JsValue> {
+    pub fn detect_rgba(&mut self, rgba: &[u8], width: u32, height: u32) -> Result<Vec<f64>, JsValue> {
         let gray = rgba_to_gray(rgba, width as usize, height as usize).map_err(|e| JsValue::from_str(&e))?;
         let results = self.session.detect_only(&gray);
         let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
@@ -512,7 +512,7 @@ impl Default for Detector {
 }
 
 impl Detector {
-    fn detect_gray(&self, gray: &GrayImage, attempts: &[u32]) -> Vec<f64> {
+    fn detect_gray(&mut self, gray: &GrayImage, attempts: &[u32]) -> Vec<f64> {
         let attempts: Vec<usize> = attempts.iter().map(|&i| i as usize).collect();
         let records = self.pipeline.detect_frame(gray, &attempts);
         let mut out = Vec::with_capacity(records.len() * DETECTION_STRIDE);
@@ -549,7 +549,7 @@ impl Detector {
 
     /// Detect the requested marker indices in an RGBA frame.
     pub fn detect_rgba(
-        &self,
+        &mut self,
         rgba: &[u8],
         width: u32,
         height: u32,
@@ -564,7 +564,7 @@ impl Detector {
     /// (used when the fast VideoFrame path is unavailable).
     #[allow(clippy::too_many_arguments)]
     pub fn detect_rgba_scaled(
-        &self,
+        &mut self,
         rgba: &[u8],
         width: u32,
         height: u32,
@@ -589,7 +589,7 @@ impl Detector {
     /// area-downscaled to `out_width` x `out_height`.
     #[allow(clippy::too_many_arguments)]
     pub fn detect_yplane(
-        &self,
+        &mut self,
         y: &[u8],
         stride: u32,
         width: u32,

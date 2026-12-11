@@ -24,17 +24,45 @@ pub fn select_uniform(
     per_cell: usize,
     max_total: usize,
 ) -> Vec<Keypoint> {
+    let mut buckets: Vec<Vec<Keypoint>> = Vec::new();
+    let mut out = Vec::new();
+    select_uniform_into(&mut kps, w, h, cell, per_cell, max_total, &mut buckets, &mut out);
+    out
+}
+
+/// Same selection as [`select_uniform`], reusing the per-cell bucket and
+/// output allocations across frames. The bucket layout must be identical to
+/// keep feature positions/order bit-identical.
+#[allow(clippy::too_many_arguments)]
+pub fn select_uniform_into(
+    kps: &mut Vec<Keypoint>,
+    w: usize,
+    h: usize,
+    cell: usize,
+    per_cell: usize,
+    max_total: usize,
+    buckets: &mut Vec<Vec<Keypoint>>,
+    out: &mut Vec<Keypoint>,
+) {
     assert!(cell > 0);
     let cols = (w + cell - 1) / cell;
     let rows = (h + cell - 1) / cell;
-    let mut buckets: Vec<Vec<Keypoint>> = vec![Vec::new(); cols * rows];
+    let cells = cols * rows;
+    // Keep capacities across pyramid levels (their grid sizes differ), so
+    // grow but never shrink; only the active prefix is cleared.
+    if buckets.len() < cells {
+        buckets.resize_with(cells, Vec::new);
+    }
+    for b in buckets[..cells].iter_mut() {
+        b.clear();
+    }
     for kp in kps.drain(..) {
         let cx = (kp.x as usize / cell).min(cols - 1);
         let cy = (kp.y as usize / cell).min(rows - 1);
         buckets[cy * cols + cx].push(kp);
     }
-    let mut out = Vec::new();
-    for b in buckets.iter_mut() {
+    out.clear();
+    for b in buckets[..cells].iter_mut() {
         b.sort_by(|a, b| b.score.total_cmp(&a.score));
         out.extend(b.iter().take(per_cell).copied());
     }
@@ -42,7 +70,6 @@ pub fn select_uniform(
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out.truncate(max_total);
     }
-    out
 }
 
 #[cfg(test)]

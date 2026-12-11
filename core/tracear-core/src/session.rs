@@ -219,7 +219,7 @@ impl Session {
     }
 
     /// Stateless one-shot detection (detectImage API): raw pose, no filter.
-    pub fn detect_only(&self, frame: &GrayImage) -> Vec<SessionResult> {
+    pub fn detect_only(&mut self, frame: &GrayImage) -> Vec<SessionResult> {
         let results = self.pipeline.detect_only(frame);
         let k = Intrinsics::from_focal_ratio(self.focal.estimate(), frame.w as f64, frame.h as f64);
         results

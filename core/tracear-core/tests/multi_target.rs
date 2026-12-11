@@ -226,7 +226,7 @@ fn max_tracked_one_is_exclusive() {
 #[test]
 fn detect_only_shares_features_across_markers() {
     let hero = 7;
-    let (pipeline, hero_img) = build_pipeline(hero);
+    let (mut pipeline, hero_img) = build_pipeline(hero);
     let scene = hero_scene(&hero_img);
     let results = pipeline.detect_only(&scene);
     assert_eq!(results.len(), 10);

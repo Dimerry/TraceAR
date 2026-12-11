@@ -3,7 +3,7 @@
 
 use nalgebra::{Matrix3, Vector3};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct GrayImage {
     pub w: usize,
     pub h: usize,
@@ -47,11 +47,23 @@ impl GrayImage {
         a * (1.0 - fx) * (1.0 - fy) + b * fx * (1.0 - fy) + c * (1.0 - fx) * fy + d * fx * fy
     }
 
-    /// 2x2 average downsample (drops odd last row/column).
-    pub fn downsample_half(&self) -> GrayImage {
+    /// Copy `self` into `out`, reusing `out`'s allocation when possible.
+    pub fn copy_from(&self, out: &mut GrayImage) {
+        out.w = self.w;
+        out.h = self.h;
+        out.data.clear();
+        out.data.extend_from_slice(&self.data);
+    }
+
+    /// 2x2 average downsample (drops odd last row/column), into a reusable
+    /// buffer.
+    pub fn downsample_half_into(&self, out: &mut GrayImage) {
         let nw = self.w / 2;
         let nh = self.h / 2;
-        let mut out = GrayImage::new(nw, nh);
+        out.w = nw;
+        out.h = nh;
+        out.data.clear();
+        out.data.resize(nw * nh, 0);
         for y in 0..nh {
             for x in 0..nw {
                 let s = self.at(2 * x, 2 * y) as u16
@@ -61,6 +73,12 @@ impl GrayImage {
                 out.set(x, y, ((s + 2) / 4) as u8);
             }
         }
+    }
+
+    /// 2x2 average downsample (drops odd last row/column).
+    pub fn downsample_half(&self) -> GrayImage {
+        let mut out = GrayImage::new(self.w / 2, self.h / 2);
+        self.downsample_half_into(&mut out);
         out
     }
 
@@ -102,8 +120,25 @@ impl GrayImage {
     /// implementation: O(1) per pixel regardless of radius, bit-identical to
     /// the naive windowed sum (pure integer arithmetic).
     pub fn box_blur(&self, radius: usize) -> GrayImage {
+        let mut out = GrayImage::new(self.w, self.h);
+        let mut tmp = Vec::new();
+        let mut acc = Vec::new();
+        self.box_blur_into(radius, &mut out, &mut tmp, &mut acc);
+        out
+    }
+
+    /// Box blur into reusable buffers. `tmp` holds the horizontal pass
+    /// (w*h u16), `acc` the vertical running column sums (w u32).
+    pub fn box_blur_into(
+        &self,
+        radius: usize,
+        out: &mut GrayImage,
+        tmp: &mut Vec<u16>,
+        acc: &mut Vec<u32>,
+    ) {
         if radius == 0 {
-            return self.clone();
+            self.copy_from(out);
+            return;
         }
         assert!(radius <= 127);
         let w = self.w;
@@ -113,8 +148,10 @@ impl GrayImage {
         let clamp_x = |x: isize| x.clamp(0, w as isize - 1) as usize;
         let clamp_y = |y: isize| y.clamp(0, h as isize - 1) as usize;
 
+        tmp.clear();
+        tmp.resize(w * h, 0);
+
         // Horizontal pass: sliding window sum per row.
-        let mut tmp = vec![0u16; w * h];
         for y in 0..h {
             let row = &self.data[y * w..(y + 1) * w];
             let orow = &mut tmp[y * w..(y + 1) * w];
@@ -123,19 +160,48 @@ impl GrayImage {
                 s += row[clamp_x(i)] as u32;
             }
             orow[0] = s as u16;
-            for x in 1..w {
-                s += row[clamp_x(x as isize + r)] as u32;
-                s -= row[clamp_x(x as isize - 1 - r)] as u32;
-                orow[x] = s as u16;
+            if w > 2 * radius + 1 {
+                // Interior: both window edges are in-bounds, so skip the
+                // per-pixel clamp (the dominant cost at 640 px).
+                let start = radius + 1;
+                let end = w - radius;
+                for x in 1..start {
+                    s += row[clamp_x(x as isize + r)] as u32;
+                    s -= row[clamp_x(x as isize - 1 - r)] as u32;
+                    orow[x] = s as u16;
+                }
+                for x in start..end {
+                    // SAFETY: x >= radius+1 and x < w-radius.
+                    unsafe {
+                        s += *row.get_unchecked(x + radius) as u32;
+                        s -= *row.get_unchecked(x - 1 - radius) as u32;
+                    }
+                    orow[x] = s as u16;
+                }
+                for x in end..w {
+                    s += row[clamp_x(x as isize + r)] as u32;
+                    s -= row[clamp_x(x as isize - 1 - r)] as u32;
+                    orow[x] = s as u16;
+                }
+            } else {
+                for x in 1..w {
+                    s += row[clamp_x(x as isize + r)] as u32;
+                    s -= row[clamp_x(x as isize - 1 - r)] as u32;
+                    orow[x] = s as u16;
+                }
             }
         }
 
         // Vertical pass: one running column-sum array swept down the image
         // (row-major access — cache friendly).
-        let mut out = GrayImage::new(w, h);
+        out.w = w;
+        out.h = h;
+        out.data.clear();
+        out.data.resize(w * h, 0);
         let norm = win * win;
         let half = norm / 2;
-        let mut acc = vec![0u32; w];
+        acc.clear();
+        acc.resize(w, 0);
         for i in -r..=r {
             let src = &tmp[clamp_y(i) * w..clamp_y(i) * w + w];
             for x in 0..w {
@@ -156,7 +222,6 @@ impl GrayImage {
                 orow[x] = ((acc[x] + half) / norm) as u8;
             }
         }
-        out
     }
 }
 
@@ -166,15 +231,42 @@ pub struct Pyramid {
 }
 
 pub fn build_pyramid(img: &GrayImage, min_side: usize, max_levels: usize) -> Pyramid {
-    let mut levels = vec![img.clone()];
-    while levels.len() < max_levels {
-        let last = levels.last().unwrap();
-        if last.w / 2 < min_side || last.h / 2 < min_side {
+    let mut levels = Vec::new();
+    build_pyramid_into(img, min_side, max_levels, &mut levels);
+    Pyramid { levels }
+}
+
+/// Build the pyramid into a reusable level buffer (avoids per-frame image
+/// allocations; the level data buffers are retained across frames).
+pub fn build_pyramid_into(
+    img: &GrayImage,
+    min_side: usize,
+    max_levels: usize,
+    levels: &mut Vec<GrayImage>,
+) {
+    if levels.is_empty() {
+        levels.push(GrayImage::new(img.w, img.h));
+    }
+    img.copy_from(&mut levels[0]);
+    let mut n = 1usize;
+    while n < max_levels {
+        let (last_w, last_h) = {
+            let last = &levels[n - 1];
+            (last.w, last.h)
+        };
+        if last_w / 2 < min_side || last_h / 2 < min_side {
             break;
         }
-        levels.push(last.downsample_half());
+        if levels.len() <= n {
+            levels.push(GrayImage::new(last_w / 2, last_h / 2));
+        }
+        let (prev, rest) = levels.split_at_mut(n);
+        let last = &prev[n - 1];
+        let out = &mut rest[0];
+        last.downsample_half_into(out);
+        n += 1;
     }
-    Pyramid { levels }
+    levels.truncate(n);
 }
 
 fn warp_into(src: &GrayImage, h_dst_to_src: &Matrix3<f64>, out: &mut GrayImage, keep_background: bool, fill: u8) {
