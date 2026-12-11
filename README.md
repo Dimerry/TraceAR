@@ -1,68 +1,177 @@
-# TraceAR (maintained fork)
+# TraceAR（维护分支）
 
-This repository is the shared TraceAR upstream for
-[PhotonCamera-ar-portrait](https://github.com/Dimerry/PhotonCamera-ar-portrait) and
-[ar-portrait](https://github.com/Dimerry/ar-portrait). It is a fork of
-[CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR) (MIT), trimmed to the
-engine core and the thin platform wrappers that both clients need.
+TraceAR 是一个面向移动端的**平面图像目标跟踪引擎**：把一张已知图片（海报、包装、卡片等）离线编译/服务器预编译成 `.tracear` 标记文件，运行时用摄像头识别它，并持续输出经过滤波的 6DoF 位姿，供 3D 内容挂载。
 
-- **Android / native**: `core/tracear-core` is compiled into
-  `libtracear.so` through the JNI layer in the PhotonCamera repository.
-- **Web**: `core/tracear-core` is compiled to wasm through
-  `core/tracear-wasm` and consumed by the TypeScript SDK in
-  `packages/tracear`.
-- **Server**: ar-portrait compiles markers with the same core version.
+核心是用 Rust 写的纯计算内核，编译到 WebAssembly 后由 TypeScript SDK 在 Web Worker 中驱动；同一份内核也可编译为原生库供移动端使用。本仓库是 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR)（MIT）的维护分支，从上游 `0.2.1` 分出，只保留引擎内核与薄封装层。当前版本 `0.4.2-photon.1`。
 
-The upstream project has been inactive since 2026-08; this fork is the
-maintained line. `main` may contain patches that are not upstream. Every
-patch carries a `[Photon patch]` comment in the source and an entry in
-[CHANGELOG.md](./CHANGELOG.md). See [UPSTREAM.md](./UPSTREAM.md) for the fork
-base commit and the merge policy.
+> 上游自 2026-08 起未再更新，本分支是持续维护的一条线。所有本地改动都在源码中带 `[Photon patch: ...]` 注释，并记入 [CHANGELOG.md](./CHANGELOG.md)。
 
-## Layout
+## 主要特点
 
-```text
-core/
-  tracear-core/    Pure-Rust CV core (detection, tracking, pose, filtering)
-  tracear-wasm/    wasm-bindgen wrapper for the browser SDK
-packages/
-  tracear/         TypeScript/JS SDK built on the wasm wrapper
-bench/             Benchmark notes (upstream)
-docs/
-  ARCHITECTURE.md  Technical design (upstream)
-```
+- **稳**：检测只在"获取目标"时做；其余帧用有状态的子像素 patch 跟踪（粗到细），配合恒速预测、Huber IRLS 加权 DLT 更新与多重门限，专门抑制手持抖动。位姿走 SE(3) One-Euro 滤波，渲染期再做延迟补偿。
+- **准**：相机内参在线自标定（平面自约束 + 中位数 + 迟滞），不再假设固定 FOV；需要时可锁定为硬件焦距 × zoom。位姿求解带近正面旋转先验，缓解单平面的旋转歧义。
+- **轻**：内核唯一依赖是 `nalgebra`；整包约 **95 KB gzip（含 wasm）**，CI 对 `dist` 设 300 KB gzip 硬上限。
+- **多目标友好**：所有目标共享每帧特征与检测预算，空闲目标轮转重试；另有重复目标抑制（同一张实体照片不会被当成两个目标反复闪烁）。
+- **可验证**：内核有 84 个 Rust 测试（含检测/跟踪/多目标/重复的端到端测试），CI 跑 `cargo test`、wasm 构建、SDK 体积检查与 CLI 冒烟。
 
-## Build and test
+## 与 MindAR 的主要差异
 
-Rust core (host tests):
+[MindAR](https://github.com/hiukim/mind-ar-js) 是该领域的先驱项目，走的是另一条工程路线。两者底层都是"特征 → 单应性 → 模板跟踪 → 滤波"，差别集中在工程取舍上：
+
+| 维度 | TraceAR | MindAR |
+| --- | --- | --- |
+| 内核 | Rust → WASM(+SIMD)，TS SDK + Web Worker | JavaScript + TensorFlow.js 自定义 WebGL kernel + OpenCV.js WASM |
+| 跟踪 | FAST + steer BRIEF 获取，**有状态 patch LK 跟踪**（粗到细） | SIFT 式 DoG + FREAK，逐帧匹配 + GPU 模板 NCC + ICP |
+| 相机标定 | 平面自标定焦距，可锁定硬件焦距 | 固定 45° FOV，不标定 |
+| 平滑与延迟 | SE(3) One-Euro（四元数 slerp）+ 渲染期预测/外推 | 对世界矩阵直接套 One-Euro，无延迟补偿 |
+| 多目标 | 共享帧特征，检测预算摊薄；重复目标抑制 | 逐目标状态 + worker 内匹配，无重复目标抑制 |
+| 包体/依赖 | ~95 KB gzip；内核只依赖 `nalgebra` | dev build >10 MB；依赖 tfjs / OpenCV.js / MediaPipe |
+| 平台能力 | Web + 原生同源内核；仅薄 three.js 适配器 | 浏览器专用；内置 `MindARThree`、A-Frame 组件、UI 和在线标记编译 |
+| 人脸/手势 | 无 | 有 MediaPipe 人脸跟踪、468 点 FaceMesh、blendshapes |
+
+上游 README 曾给出同设备对比数据（marker 中心中位抖动，640 px 帧）：**1.9 px vs 5.5 px**，跟踪期 CV 约 2.5 ms/帧、检测约 20 ms。上游对比[Side-by-side with MindAR](https://cagkebabi.github.io/TraceAR/compare)。
+
+**MindAR 是功能齐全、接入最省事的 Web AR 库；TraceAR 是专注跟踪稳定性、可移植性与体积的引擎。** 需要人脸跟踪、A-Frame 声明式组件，MindAR 更合适；追求低抖动、自标定、小包体和 Web/原生同源，TraceAR 的设计更对口。
+
+## 快速开始
+
+### 安装
+
+本项目通过 GitHub Release 以 tarball 发布（附 sha256），不发布到 npm：
 
 ```sh
-cd core
-cargo test
+npm i https://github.com/Dimerry/TraceAR/releases/download/<tag>/tracear-sdk-<tag>.tar.gz
 ```
 
-Web SDK (requires Rust, wasm-pack and Node 20+):
+SDK 需要 bundler。使用 **Vite** 时加一行，避免 dev server 预打包 SDK（会破坏 worker/WASM 资源 URL；生产构建不受影响）：
+
+```ts
+// vite.config.ts
+export default defineConfig({
+  optimizeDeps: { exclude: ["@dimerry/tracear-sdk"] },
+});
+```
+
+CDN 直接引入暂不可用（worker 必须同源），摄像头需要 HTTPS（`localhost` 除外）。
+
+### 1 · 编译标记
+
+把目标图片离线编译成 `.tracear` 文件。推荐纹理丰富、非对称的图；大面积纯色和重复图案效果较差：
+
+```sh
+# 从仓库源码
+node packages/tracear/bin/tracear.mjs compile poster.png            # -> poster.tracear
+node packages/tracear/bin/tracear.mjs compile a.png b.png -o album.tracear  # 多标记包
+node packages/tracear/bin/tracear.mjs pack a.tracear b.tracear -o album.tracear
+```
+
+也可以在浏览器里编译：
+
+```ts
+import { compileImage, packMarkers } from "@dimerry/tracear-sdk/compiler";
+const { data } = await compileImage(imageFileOrCanvas); // Uint8Array (.tracear)
+```
+
+多目标开销很低：帧特征在所有标记间共享，空闲目标的检测被摊薄，十个目标每帧成本与一个接近。
+
+### 2 · 开始跟踪
+
+```ts
+import { Tracear } from "@dimerry/tracear-sdk";
+
+const tracker = await Tracear.create({
+  container: document.querySelector("#ar")!, // SDK 会往里追加 <video>
+  targets: ["/markers/poster.tracear"],
+  targetWidthsMeters: [0.2], // 可选：物理宽度，决定位姿单位
+  maxTracked: 1,             // 可选：独占模式，一次只跟踪一个目标
+});
+
+tracker.on("targetFound", ({ index }) => console.log("found", index));
+tracker.on("targetLost", ({ index }) => console.log("lost", index));
+tracker.on("update", (e) => {
+  // e.homography: 标记像素 -> 处理帧像素（Float64Array, row-major 3x3）
+  // e.pose: 滤波后的 6DoF 位姿与速度
+  // e.tracking: 重检测帧为 false，跟踪帧为 true
+});
+
+await tracker.start();
+```
+
+渲染时按**显示时刻**取位姿，这样能抵消流水线延迟：
+
+```ts
+const m = tracker.poseAt(0, performance.now()); // column-major 4x4 | null
+```
+
+### 3 · three.js
+
+```ts
+import * as THREE from "three";
+import { TracearThree } from "@dimerry/tracear-sdk/three";
+
+const t3 = new TracearThree(tracker);
+scene.add(t3.anchor(0));        // 把你的内容放进这个 Group
+// 每帧（推荐用 video.requestVideoFrameCallback 驱动）：
+t3.update();
+renderer.render(scene, t3.camera); // 相机投影跟随自标定内参
+```
+
+锚点空间：原点在标记中心，X 向右、Y 向上、Z 指向标记外侧；1 单位 = 标记的物理宽度（未设置时为 1 个标记宽）。
+
+### 约定
+
+- 单应性是 row-major 3×3，映射**标记像素 → 处理后帧像素**（`p' = H·(x,y,1)`，再除以 w）。
+- 位姿把以标记为中心的物体坐标系映射到 **OpenCV 风格相机系**（X 右、Y 下、Z 前）；`tracear/three` 负责转成 WebGL 约定。
+- 内参由跟踪视图在线估计（`tracker.intrinsics()`），初值为典型手机 FOV；长边比例定义使横竖屏旋转不敏感。
+
+### 焦距锁定
+
+自标定会在里程碑上跳变，导致叠加内容整体缩放（"呼吸"）。SDK 支持把焦距锁到已知值，例如硬件内参 × 当前 zoom：
+
+```ts
+// f_px / max(captureWidth, captureHeight)，典型范围 0.4–2.5
+tracker.setFocalRatio(fPx / Math.max(imageWidth, imageHeight));
+// 用户缩放时：baseRatio * effectiveZoom
+
+tracker.clearFocalRatio();            // 恢复自标定（保留已积累的样本）
+tracker.focalRatio;                   // 当前 f / 长边，null = 还没有结果
+tracker.focalLocked;                  // 是否处于锁定状态
+tracker.on("focalRatioChange", ({ ratio, locked, source }) => { /* ... */ });
+```
+
+锁定时忽略所有观测，错误的初值不会自愈；`stop()` / `reset()` 不解锁，必须显式 `clearFocalRatio()`。运行中改值会让已有滤波状态产生一次视觉跳变。也可以在 `Tracear.create()` 里用 `initialFocalRatio` 在首帧前锁定。
+
+## 3D Demo
+
+同级的 `TraceAR-3D-Demo` 是一个展示性项目：用**同一张照片**同时做两件事——TraceAR 生成标记并负责识别/位姿，SHARP 生成 3D Gaussian Splatting（3DGS）；浏览器里用 `@mkkellogg/gaussian-splats-3d` 把 3DGS 内容贴回照片，并支持陀螺仪 + 摇杆探索。
+
+- 前端：Vite + TypeScript；SDK 以内置预编译 wasm 的形式随 demo 提供。
+- 后端：FastAPI，提供 OpenVINO（CPU / Intel Arc）与 PyTorch（CUDA / CPU）两条 3DGS 推理路径。
+- 注意：demo 不包含 Apple `ml-sharp` 源码、模型权重或转换产物，需要自行准备并遵守其许可；SHARP 模型为研究用途。该 demo 属于实验性尝试，陀螺仪 + 摇杆探索存在漂移，WebXR/ARCore 路线已放弃。
+
+详见 `TraceAR-3D-Demo/README.md`。
+
+## 构建与测试
+
+Rust 内核（host 测试）：
+
+```sh
+cd core && cargo test
+```
+
+Web SDK（需要 Rust、wasm-pack、Node 20+）：
 
 ```sh
 npm install
-npm run build:wasm    # core -> packages/tracear/src/wasm
-npm run build:sdk     # type-check + dist
+npm run build:wasm   # core -> packages/tracear/src/wasm
+npm run build:sdk    # 类型检查 + dist
 ```
 
-Android builds happen in the PhotonCamera checkout:
-`tools/build-tracear.sh` (see `native/README.md` there).
+## 版本与发布
 
-## Versioning
+发布 tag 为 `vX.Y.Z-photon.N`。两个下游 AR 客户端（PhotonCamera-ar-portrait、ar-portrait）pin 同一个 tag，以保证内核版本一致；它们只作为消费方出现，本仓库的重心始终是引擎本身。tag 只在 `cargo test` 通过且 wasm SDK 构建成功后才打；发布产物（`tracear-sdk-<tag>.tar.gz` + sha256）由 CI 附加到 GitHub Release。
 
-Releases are tagged `vX.Y.Z-photon.N`. Both clients pin the same tag:
 
-- PhotonCamera records it in `native/TRACEAR_VERSION`.
-- ar-portrait records it in `web/tracear/VERSION`.
+## 许可
 
-A tag is only cut after `cargo test` passes and the wasm SDK builds. Release
-artifacts (`tracear-sdk-<tag>.tar.gz` plus sha256) are attached to the GitHub
-release by CI.
-
-## License
-
-MIT. The original copyright notice is preserved in [LICENSE](./LICENSE).
+MIT。原版权声明保留在 [LICENSE](./LICENSE)。
