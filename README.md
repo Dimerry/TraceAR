@@ -2,7 +2,7 @@
 
 TraceAR 是一个面向移动端的**平面图像目标跟踪引擎**：把一张已知图片（海报、包装、卡片等）离线编译/服务器预编译成 `.tracear` 标记文件，运行时用摄像头识别它，并持续输出经过滤波的 6DoF 位姿，供 3D 内容挂载。
 
-核心是用 Rust 写的纯计算内核，编译到 WebAssembly 后由 TypeScript SDK 在 Web Worker 中驱动；同一份内核也可编译为原生库供移动端使用。本仓库是 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR)（MIT）的维护分支，从上游 `0.2.1` 分出，只保留引擎内核与薄封装层。当前版本 `0.4.2-photon.1`。
+核心是用 Rust 写的纯计算内核，编译到 WebAssembly 后由 TypeScript SDK 在 Web Worker 中驱动；检测阶段的描述子匹配可选地在 WebGPU compute shader 上运行（wasm 自动回退）。同一份内核也可编译为原生库供移动端使用。本仓库是 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR)（MIT）的维护分支，从上游 `0.2.1` 分出，只保留引擎内核与薄封装层。当前版本 `0.4.3-photon.1`。
 
 > 上游自 2026-08 起未再更新，本分支是持续维护的一条线。所有本地改动都在源码中带 `[Photon patch: ...]` 注释，并记入 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -10,9 +10,10 @@ TraceAR 是一个面向移动端的**平面图像目标跟踪引擎**：把一�
 
 - **稳**：检测只在"获取目标"时做；其余帧用有状态的子像素 patch 跟踪（粗到细），配合恒速预测、Huber IRLS 加权 DLT 更新与多重门限，专门抑制手持抖动。位姿走 SE(3) One-Euro 滤波，渲染期再做延迟补偿。
 - **准**：相机内参在线自标定（平面自约束 + 中位数 + 迟滞），不再假设固定 FOV；需要时可锁定为硬件焦距 × zoom。位姿求解带近正面旋转先验，缓解单平面的旋转歧义。
-- **轻**：内核唯一依赖是 `nalgebra`；整包约 **95 KB gzip（含 wasm）**，CI 对 `dist` 设 300 KB gzip 硬上限。
+- **轻**：内核唯一依赖是 `nalgebra`；整包约 **118 KB gzip（含 wasm）**，CI 对 `dist` 设 300 KB gzip 硬上限。
 - **多目标友好**：所有目标共享每帧特征与检测预算，空闲目标轮转重试；另有重复目标抑制（同一张实体照片不会被当成两个目标反复闪烁）。
-- **可验证**：内核有 84 个 Rust 测试（含检测/跟踪/多目标/重复的端到端测试），CI 跑 `cargo test`、wasm 构建、SDK 体积检查与 CLI 冒烟。
+- **可选的 GPU 匹配**：检测阶段的 Hamming 匹配可在 WebGPU compute shader 上并行执行，比较量越大收益越明显；无 WebGPU 时自动回退 wasm，行为不变。跟踪路径不经过 GPU（那里本来只有 ~2.5 ms）。
+- **可验证**：内核有 85 个 Rust 测试（含检测/跟踪/多目标/重复的端到端测试），CI 跑 `cargo test`、wasm 构建、SDK 体积检查与 CLI 冒烟；仓库内还有 GPU/CPU 基准工具（见下文）。
 
 ## 与 MindAR 的主要差异
 
@@ -22,10 +23,11 @@ TraceAR 是一个面向移动端的**平面图像目标跟踪引擎**：把一�
 | --- | --- | --- |
 | 内核 | Rust → WASM(+SIMD)，TS SDK + Web Worker | JavaScript + TensorFlow.js 自定义 WebGL kernel + OpenCV.js WASM |
 | 跟踪 | FAST + steer BRIEF 获取，**有状态 patch LK 跟踪**（粗到细） | SIFT 式 DoG + FREAK，逐帧匹配 + GPU 模板 NCC + ICP |
+| GPU 加速 | 检测匹配可选 **WebGPU compute**（wasm 回退），跟踪不占用 GPU | 前处理/匹配/跟踪均走 tfjs **WebGL** fragment shader 伪 compute |
 | 相机标定 | 平面自标定焦距，可锁定硬件焦距 | 固定 45° FOV，不标定 |
 | 平滑与延迟 | SE(3) One-Euro（四元数 slerp）+ 渲染期预测/外推 | 对世界矩阵直接套 One-Euro，无延迟补偿 |
 | 多目标 | 共享帧特征，检测预算摊薄；重复目标抑制 | 逐目标状态 + worker 内匹配，无重复目标抑制 |
-| 包体/依赖 | ~95 KB gzip；内核只依赖 `nalgebra` | dev build >10 MB；依赖 tfjs / OpenCV.js / MediaPipe |
+| 包体/依赖 | ~118 KB gzip；内核只依赖 `nalgebra` | dev build >10 MB；依赖 tfjs / OpenCV.js / MediaPipe |
 | 平台能力 | Web + 原生同源内核；仅薄 three.js 适配器 | 浏览器专用；内置 `MindARThree`、A-Frame 组件、UI 和在线标记编译 |
 | 人脸/手势 | 无 | 有 MediaPipe 人脸跟踪、468 点 FaceMesh、blendshapes |
 
@@ -141,6 +143,26 @@ tracker.on("focalRatioChange", ({ ratio, locked, source }) => { /* ... */ });
 
 锁定时忽略所有观测，错误的初值不会自愈；`stop()` / `reset()` 不解锁，必须显式 `clearFocalRatio()`。运行中改值会让已有滤波状态产生一次视觉跳变。也可以在 `Tracear.create()` 里用 `initialFocalRatio` 在首帧前锁定。
 
+### GPU 加速（可选）
+
+检测阶段的描述子匹配可以在 WebGPU compute shader 上运行：wasm 抽取共享帧特征并决定本帧要检测哪些目标，GPU 并行完成 Hamming 搜索（最优/次优 + 尺度感知的 ratio test），只把少量候选匹配交回 wasm 做 RANSAC、位姿与滤波。
+
+```ts
+const tracker = await Tracear.create({
+  container,
+  targets: ["/markers/poster.tracear"],
+  preferGpu: true,         // 默认 true；false 强制 wasm
+  maxDetectPerFrame: 16,   // 每帧最多检测多少个目标（默认 2）
+  priorityAttempts: 0,    // 近期丢失目标的重试上限（默认 2）
+});
+tracker.backend;          // "webgpu" | "wasm"（实际生效的后端）
+tracker.on("gpuFallback", ({ message }) => console.warn("GPU 回退:", message));
+tracker.on("frameProcessed", ({ ms }) => { /* 每帧 worker 耗时，含未命中帧 */ });
+```
+
+- 无 WebGPU（旧 Android / iOS < 26）或 shader 失败时自动回退 wasm，并且**同一帧不会丢失**；`detectImage()` 一次性检测仍走 wasm。
+- 实测（Honor WIN / Adreno / Chrome 158）：WGSL 与 CPU 参考实现逐位一致；匹配阶段在高比较量下快 20–50×（50 个 512px 目标约 9750 万次比较，GPU 47 ms）；整帧检测端到端提升约 1.4–1.7×（取多次交错运行的最小值），跟踪路径无收益。
+
 ## 3D Demo
 
 同级的 `TraceAR-3D-Demo` 是一个展示性项目：用**同一张照片**同时做两件事——TraceAR 生成标记并负责识别/位姿，SHARP 生成 3D Gaussian Splatting（3DGS）；浏览器里用 `@mkkellogg/gaussian-splats-3d` 把 3DGS 内容贴回照片，并支持陀螺仪 + 摇杆探索。
@@ -165,6 +187,14 @@ Web SDK（需要 Rust、wasm-pack、Node 20+）：
 npm install
 npm run build:wasm   # core -> packages/tracear/src/wasm
 npm run build:sdk    # 类型检查 + dist
+```
+
+GPU/CPU 基准（手机浏览器，详见 `bench/gpu-vs-cpu/README.md`）：
+
+```sh
+python3 bench/gpu-vs-cpu/server.py /home/dimerry/TraceAR
+adb reverse tcp:8000 tcp:8000
+# 在手机 Chrome 打开 http://localhost:8000/bench/gpu-vs-cpu/
 ```
 
 ## 版本与发布
