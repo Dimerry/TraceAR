@@ -201,7 +201,7 @@ export class Tracear {
         if (ev.data.ratio !== null) this.focalRatioValue = ev.data.ratio;
         this.focalLockedValue = ev.data.locked;
         this.emitter.emit("focalRatioChange", {
-          ratio: this.focalRatio > 0 ? this.focalRatio : null,
+          ratio: this.focalRatio,
           locked: this.focalLockedValue,
           source: ev.data.locked ? "lock" : "unlock",
         });
