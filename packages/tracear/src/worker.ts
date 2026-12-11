@@ -13,6 +13,15 @@ export interface InitMessage {
   widths: number[];
   /** Cap on simultaneously tracked markers (0/undefined = unlimited). */
   maxTracked?: number;
+  /** Optional focal lock (f / long side) applied before the first frame. */
+  focalRatio?: number;
+}
+
+/** Lock the focal ratio (f / long side), or resume self-calibration with null. */
+export interface SetFocalRatioMessage {
+  type: "setFocalRatio";
+  ratio: number | null;
+  requestId?: number;
 }
 
 export interface FrameMessage {
@@ -40,7 +49,7 @@ export interface ReadyMessage {
 
 export interface ResultMessage {
   type: "result";
-  /** RESULT_STRIDE (12) f64 per marker: [found, h x 9, inliers, matches]. */
+  /** RESULT_STRIDE (37) f64 per marker; slot 36 is the current focal ratio. */
   data: Float64Array;
   ms: number;
   timestamp: number;
@@ -49,9 +58,20 @@ export interface ResultMessage {
   requestId?: number;
 }
 
+/** acknowledgement for setFocalRatio; ratio is null when unlocking. */
+export interface FocalRatioMessage {
+  type: "focalRatio";
+  ratio: number | null;
+  locked: boolean;
+  requestId?: number;
+}
+
+export type TracearErrorCode = "INVALID_FOCAL_RATIO" | "WORKER_INIT_FAILED";
+
 export interface ErrorMessage {
   type: "error";
   message: string;
+  code?: TracearErrorCode;
 }
 
 /** The VideoFrame path is unusable here (format/API) — use bitmaps instead. */
@@ -60,11 +80,21 @@ export interface FallbackMessage {
 }
 
 const post = (
-  msg: ReadyMessage | ResultMessage | ErrorMessage | FallbackMessage,
+  msg: ReadyMessage | ResultMessage | FocalRatioMessage | ErrorMessage | FallbackMessage,
   transfer: Transferable[] = [],
 ) => (self as unknown as Worker).postMessage(msg, transfer);
 
+const invalidFocalRatio = () =>
+  post({
+    type: "error",
+    code: "INVALID_FOCAL_RATIO" as const,
+    message: "tracear: focal ratio must be a finite number > 0 (or null to resume self-calibration)",
+  });
+
 let engine: Engine | null = null;
+// onmessage is async; a control message can arrive while init() is pending.
+// Keep only the latest request — it reflects the caller's final intent.
+let pendingFocal: SetFocalRatioMessage | null = null;
 let canvas: OffscreenCanvas | null = null;
 let ctx: OffscreenCanvasRenderingContext2D | null = null;
 
@@ -134,7 +164,9 @@ function rgbaFromBitmap(bitmap: ImageBitmap, w: number, h: number): Uint8Array {
   return new Uint8Array(ctx.getImageData(0, 0, w, h).data.buffer);
 }
 
-self.onmessage = async (ev: MessageEvent<InitMessage | FrameMessage>) => {
+self.onmessage = async (
+  ev: MessageEvent<InitMessage | FrameMessage | SetFocalRatioMessage>,
+) => {
   const msg = ev.data;
   try {
     if (msg.type === "init") {
@@ -142,6 +174,23 @@ self.onmessage = async (ev: MessageEvent<InitMessage | FrameMessage>) => {
       engine = new Engine();
       if (msg.maxTracked && msg.maxTracked > 0) {
         engine.set_max_tracked(msg.maxTracked);
+      }
+      if (msg.focalRatio !== undefined) {
+        if (Number.isFinite(msg.focalRatio) && msg.focalRatio > 0) {
+          engine.set_focal_ratio(msg.focalRatio);
+        } else {
+          invalidFocalRatio();
+        }
+      }
+      if (pendingFocal) {
+        engine.set_focal_ratio(pendingFocal.ratio ?? 0);
+        post({
+          type: "focalRatio",
+          ratio: pendingFocal.ratio,
+          locked: pendingFocal.ratio !== null,
+          requestId: pendingFocal.requestId,
+        });
+        pendingFocal = null;
       }
       const markerSizes: [number, number][] = [];
       // A target file may hold one marker or a multi-marker pack; widths are
@@ -159,6 +208,22 @@ self.onmessage = async (ev: MessageEvent<InitMessage | FrameMessage>) => {
         }
       }
       post({ type: "ready", markerSizes });
+    } else if (msg.type === "setFocalRatio") {
+      if (!engine) {
+        pendingFocal = msg;
+        return;
+      }
+      if (msg.ratio !== null && (!Number.isFinite(msg.ratio) || msg.ratio <= 0)) {
+        invalidFocalRatio();
+        return;
+      }
+      engine.set_focal_ratio(msg.ratio ?? 0);
+      post({
+        type: "focalRatio",
+        ratio: msg.ratio,
+        locked: msg.ratio !== null,
+        requestId: msg.requestId,
+      });
     } else if (msg.type === "frame") {
       if (!engine) {
         msg.videoFrame?.close();
@@ -231,7 +296,11 @@ self.onmessage = async (ev: MessageEvent<InitMessage | FrameMessage>) => {
       }
       post({ type: "fallback" });
     } else {
-      post({ type: "error", message: e instanceof Error ? e.message : String(e) });
+      post({
+        type: "error",
+        message: e instanceof Error ? e.message : String(e),
+        ...(msg.type === "init" ? { code: "WORKER_INIT_FAILED" as const } : {}),
+      });
     }
   }
 };

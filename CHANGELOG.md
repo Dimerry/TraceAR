@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clearing a lock keeps the last locked value served until fresh observations
   replace it.
 
+### Added
+
+- **Focal lock in the TypeScript SDK.** `Tracear.setFocalRatio(ratio)`,
+  `clearFocalRatio()`, `initialFocalRatio` config, `focalRatio` / `focalLocked`
+  getters and a `focalRatioChange` event. The worker forwards the lock to the
+  wasm engine; calibration changes are now read from result slot 36 on every
+  frame (not only when a target is found), so `intrinsics()` stays fresh.
+  `Session::is_focal_locked()` exposes the lock state.
+
 ## [0.4.2-photon.1] — 2026-12-08
 
 ### Added

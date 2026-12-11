@@ -120,7 +120,26 @@ marker; 1 unit = the target's physical width unit (1 marker-width if unset).
 - Poses map the marker-centered object frame into an **OpenCV-style camera
   frame** (X right, Y down, Z forward); `tracear/three` converts for WebGL.
 - Camera intrinsics are estimated online from tracked views
-  (`tracker.intrinsics()`), starting from a typical phone FOV.
+  (`tracker.intrinsics()`), starting from a typical phone FOV. The ratio is
+  `f / long_side`, so it is orientation-invariant.
+
+### Focal lock
+
+Self-calibration updates at milestones, which can make overlays rescale
+("breathing"). Freeze it to a known value instead:
+
+```ts
+tracker.setFocalRatio(fPx / Math.max(imageWidth, imageHeight)); // lock
+tracker.clearFocalRatio();                                     // resume calibration
+tracker.focalRatio;   // current f / long_side (null before the first result)
+tracker.focalLocked;  // whether the ratio is locked
+tracker.on("focalRatioChange", ({ ratio, locked, source }) => { /* ... */ });
+```
+
+Use `baseRatio * effectiveZoom` to follow user zoom deterministically. The
+lock ignores all observations, persists across `stop()`/`reset()`, and is only
+released by `clearFocalRatio()`. `initialFocalRatio` in `Tracear.create()`
+locks before the first frame.
 
 ## How it stays smooth
 

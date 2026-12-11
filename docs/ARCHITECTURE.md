@@ -218,7 +218,8 @@ await tracker.start();
 - **iOS camera quirks** (resolution caps, `requestVideoFrameCallback` timing,
   auto-exposure swings) — mitigated by the M1 device-smoke-test demo, early.
 - **Focal estimation quality** affects pose realism (not stability). Fallback:
-  per-device FOV table + manual override in the SDK config.
+  per-device FOV table + `initialFocalRatio` / `setFocalRatio()` lock in the SDK
+  (hardware focal × zoom), with `clearFocalRatio()` to resume calibration.
 - **BRIEF under strong tilt** (> ~55°) will degrade detection; acceptable for
   v1, affine-warped detection retry is a known extension.
 - Real-device jitter has sources outside our control (rolling shutter, AE

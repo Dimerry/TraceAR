@@ -153,14 +153,25 @@ impl Engine {
     }
 
     /// Freeze the focal estimate at `ratio` (f / long side), e.g. from the
-    /// camera's hardware intrinsics and current zoom. `ratio <= 0` resumes
-    /// self-calibration.
+    /// camera's hardware intrinsics and current zoom. A finite `ratio > 0`
+    /// locks; `ratio <= 0` resumes self-calibration. Non-finite input is
+    /// ignored (NaN used to unlock accidentally, since `NaN > 0.0` is false).
     pub fn set_focal_ratio(&mut self, ratio: f64) {
-        if ratio > 0.0 {
+        if ratio.is_finite() && ratio > 0.0 {
             self.session.set_focal_ratio(ratio);
-        } else {
+        } else if ratio.is_finite() {
             self.session.clear_focal_ratio();
         }
+    }
+
+    /// Current served focal ratio (f / long side), locked or calibrated.
+    pub fn focal_ratio(&self) -> f64 {
+        self.session.focal_ratio()
+    }
+
+    /// Whether the focal ratio is currently locked by the caller.
+    pub fn is_focal_locked(&self) -> bool {
+        self.session.is_focal_locked()
     }
 
     /// Drop all tracking/filter state (e.g. when the camera stops).
@@ -245,5 +256,18 @@ mod tests {
         assert_eq!(g.data, vec![1, 2, 3, 4, 5, 6]);
         assert!(gray_from_y_plane(&y, 2, 3, 2).is_err()); // stride < width
         assert!(gray_from_y_plane(&y[..5], 4, 3, 2).is_err()); // too short
+    }
+
+    #[test]
+    fn focal_lock_binding() {
+        let mut engine = Engine::new();
+        assert!(!engine.is_focal_locked());
+        engine.set_focal_ratio(0.9);
+        assert!(engine.is_focal_locked());
+        assert_eq!(engine.focal_ratio(), 0.9);
+        engine.set_focal_ratio(f64::NAN);
+        assert!(engine.is_focal_locked());
+        engine.set_focal_ratio(0.0);
+        assert!(!engine.is_focal_locked());
     }
 }

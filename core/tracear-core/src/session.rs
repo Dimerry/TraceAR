@@ -82,6 +82,13 @@ impl Session {
         self.focal.estimate()
     }
 
+    /// Whether the focal estimate is externally locked. A lock survives
+    /// [`reset`](Self::reset) and is only released by
+    /// [`clear_focal_ratio`](Self::clear_focal_ratio).
+    pub fn is_focal_locked(&self) -> bool {
+        self.focal.is_locked()
+    }
+
     /// Freezes the focal estimate at `ratio` (hardware focal × current zoom).
     /// Non-finite or non-positive values clear the lock and resume
     /// self-calibration. Observations are ignored while locked.
@@ -93,7 +100,7 @@ impl Session {
         }
     }
 
-    /// Resumes focal self-calibration.
+    /// Resumes focal self-calibration from the existing samples.
     pub fn clear_focal_ratio(&mut self) {
         self.focal.unlock();
     }
@@ -251,5 +258,31 @@ mod tests {
         let hc = crate::homography::project(&h_gt, 160.0, 160.0);
         let err = ((center.0 - hc.0).powi(2) + (center.1 - hc.1).powi(2)).sqrt();
         assert!(err < 3.0, "center reprojection error = {err:.2} px");
+    }
+
+    #[test]
+    fn focal_lock_survives_reset_and_is_explicitly_released() {
+        let mut session = Session::new(SessionConfig::default());
+        assert!(!session.is_focal_locked());
+        let default = session.focal_ratio();
+
+        session.set_focal_ratio(0.9);
+        assert!(session.is_focal_locked());
+        assert_eq!(session.focal_ratio(), 0.9);
+
+        // Non-finite / non-positive input must not silently unlock (the wasm
+        // binding used to treat NaN as "unlock" because NaN > 0.0 is false).
+        session.set_focal_ratio(f64::NAN);
+        session.set_focal_ratio(0.0);
+        assert!(session.is_focal_locked());
+        assert_eq!(session.focal_ratio(), 0.9);
+
+        session.reset();
+        assert!(session.is_focal_locked(), "reset must not change the caller's zoom lock");
+        assert_eq!(session.focal_ratio(), 0.9);
+
+        session.clear_focal_ratio();
+        assert!(!session.is_focal_locked());
+        assert_eq!(session.focal_ratio(), default);
     }
 }
