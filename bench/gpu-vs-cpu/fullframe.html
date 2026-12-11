@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TraceAR · full-frame detection sweep</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; }
+  table { border-collapse: collapse; margin-top: 12px; }
+  th, td { border: 1px solid #ccc; padding: 4px 10px; text-align: right; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  .miss { color: #b00; }
+</style>
+</head>
+<body>
+<h1>Full-frame detection sweep</h1>
+<p>
+  Measures <code>detectImage()</code> on synthetic frames. Increasing the marker
+  source resolution adds pyramid scales, which raises the number of compiled
+  descriptors T; increasing the frame size raises the frame-side cost and the
+  query count Q (capped per level). Together they are the comparison-count
+  sweep until runtime budgets are exposed.
+</p>
+<p id="status">idle</p>
+<table id="out">
+  <thead><tr>
+    <th>marker px</th><th>frame long side</th><th>wall ms</th><th>worker ms</th><th>found</th><th>inliers</th>
+  </tr></thead>
+  <tbody></tbody>
+</table>
+<script type="module">
+import { Tracear } from "/packages/tracear/dist/index.js";
+import { compileImage } from "/packages/tracear/dist/compiler.js";
+
+const MARKER_SIZES = [256, 512, 1024, 2048];
+const FRAME_SIZES = [320, 480, 640, 960, 1280];
+const REPEAT = 3;
+
+const statusEl = document.getElementById("status");
+const tbody = document.querySelector("#out tbody");
+
+function xorshift(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5; s >>>= 0;
+    return s;
+  };
+}
+
+/** Textured marker: high-contrast shapes at every scale, deterministic. */
+function makeMarkerCanvas(size, seed = 7) {
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const ctx = c.getContext("2d");
+  const rnd = xorshift(seed);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, size, size);
+  const n = 160;
+  for (let i = 0; i < n; i++) {
+    const s = size * (0.01 + (rnd() % 1000) / 1000 * 0.12);
+    const x = (rnd() % 1000) / 1000 * (size - s);
+    const y = (rnd() % 1000) / 1000 * (size - s);
+    ctx.fillStyle = `rgb(${rnd() % 256},${rnd() % 256},${rnd() % 256})`;
+    const kind = rnd() % 3;
+    if (kind === 0) ctx.fillRect(x, y, s, s);
+    else if (kind === 1) { ctx.beginPath(); ctx.arc(x + s / 2, y + s / 2, s / 2, 0, Math.PI * 2); ctx.fill(); }
+    else { ctx.beginPath(); ctx.moveTo(x, y + s); ctx.lineTo(x + s / 2, y); ctx.lineTo(x + s, y + s); ctx.closePath(); ctx.fill(); }
+  }
+  return c;
+}
+
+/** Synthetic camera frame: marker under affine transform on a noisy scene. */
+function makeFrameCanvas(markerCanvas, w, h, seed = 11) {
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  const rnd = xorshift(seed);
+  ctx.fillStyle = "#444";
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < 120; i++) {
+    const s = 5 + (rnd() % 60);
+    ctx.fillStyle = `rgb(${60 + rnd() % 120},${60 + rnd() % 120},${60 + rnd() % 120})`;
+    ctx.fillRect((rnd() % 1000) / 1000 * w, (rnd() % 1000) / 1000 * h, s, s);
+  }
+  const targetW = w * 0.45;
+  const scale = targetW / markerCanvas.width;
+  const angle = ((rnd() % 1000) / 1000 - 0.5) * 0.7;
+  const skew = ((rnd() % 1000) / 1000 - 0.5) * 0.25;
+  ctx.save();
+  ctx.translate(w / 2, h / 2);
+  ctx.rotate(angle);
+  ctx.transform(1, 0, skew, 1, 0, 0);
+  ctx.scale(scale, scale);
+  ctx.drawImage(markerCanvas, -markerCanvas.width / 2, -markerCanvas.height / 2);
+  ctx.restore();
+  return c;
+}
+
+function median(a) {
+  const s = [...a].sort((x, y) => x - y);
+  return s[Math.floor(s.length / 2)];
+}
+
+async function post(kind, data) {
+  try {
+    await fetch("/result", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind, ua: navigator.userAgent, t: new Date().toISOString(), ...data }),
+    });
+  } catch (e) { /* offline: results stay on screen */ }
+}
+
+function row(cells, cls) {
+  const tr = document.createElement("tr");
+  for (const c of cells) {
+    const td = document.createElement("td");
+    td.textContent = String(c);
+    if (cls) td.className = cls;
+    tr.appendChild(td);
+  }
+  tbody.appendChild(tr);
+}
+
+(async () => {
+  const results = [];
+  const container = document.createElement("div");
+  container.style.display = "none";
+  document.body.appendChild(container);
+  for (const markerSize of MARKER_SIZES) {
+    const markerCanvas = makeMarkerCanvas(markerSize);
+    statusEl.textContent = `compiling ${markerSize}px marker…`;
+    const t0 = performance.now();
+    const { data: markerBytes } = await compileImage(markerCanvas);
+    const compileMs = performance.now() - t0;
+    for (const frameSize of FRAME_SIZES) {
+      const frame = makeFrameCanvas(markerCanvas, frameSize, Math.round(frameSize * 0.75));
+      let tracker = null;
+      try {
+        tracker = await Tracear.create({
+          container,
+          targets: [markerBytes],
+          maxProcessSize: frameSize,
+        });
+        const wall = [], worker = [];
+        let found = 0, inliers = 0;
+        for (let r = 0; r < REPEAT; r++) {
+          const tw = performance.now();
+          const out = await tracker.detectImage(frame);
+          wall.push(performance.now() - tw);
+          const hit = out.find((o) => o);
+          if (hit) {
+            found++;
+            inliers = hit.inliers;
+            worker.push(hit.workerMs);
+          } else {
+            worker.push(NaN);
+          }
+        }
+        const wallMs = median(wall);
+        const workerMs = median(worker.filter((v) => !Number.isNaN(v)));
+        row([markerSize, frameSize, wallMs.toFixed(1), workerMs ? workerMs.toFixed(1) : "–", `${found}/${REPEAT}`, inliers], found ? undefined : "miss");
+        results.push({ markerSize, frameSize, compileMs, wallMs, workerMs, found, inliers });
+      } catch (e) {
+        row([markerSize, frameSize, "ERROR: " + e.message, "", "", ""], "miss");
+        results.push({ markerSize, frameSize, error: String(e.message ?? e) });
+      } finally {
+        tracker?.dispose();
+      }
+    }
+  }
+  await post("fullframe", { results });
+  statusEl.textContent = "done";
+})();
+</script>
+</body>
+</html>

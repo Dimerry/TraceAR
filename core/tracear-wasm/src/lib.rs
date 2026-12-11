@@ -1,11 +1,22 @@
 //! WASM bindings: a thin, allocation-conscious layer over tracear-core.
 //! All heavy lifting stays in the core crate; this file only converts types.
 
+use tracear_core::brief::Descriptor;
 use tracear_core::image::GrayImage;
 use tracear_core::marker::{compile_marker, CompileConfig, CompiledMarker};
-use tracear_core::pipeline::MarkerStatus;
+use tracear_core::pipeline::{MarkerStatus, MatchRecord};
 use tracear_core::session::{Session, SessionConfig, SessionResult};
 use wasm_bindgen::prelude::*;
+
+/// A 256-bit descriptor as 8 little-endian u32 words (WGSL has no u64).
+fn descriptor_words(d: &Descriptor) -> [u32; 8] {
+    let mut out = [0u32; 8];
+    for (i, w) in d.iter().enumerate() {
+        out[i * 2] = (*w & 0xffff_ffff) as u32;
+        out[i * 2 + 1] = (*w >> 32) as u32;
+    }
+    out
+}
 
 /// Grayscale straight from a video frame's Y (luma) plane — no color
 /// conversion, no canvas readback. `stride` is the plane's row pitch in
@@ -144,6 +155,17 @@ impl Engine {
         }
     }
 
+    /// Max full-detection attempts per frame across all lost markers.
+    /// 0 disables new detections (tracking still runs).
+    pub fn set_max_detect_per_frame(&mut self, n: u32) {
+        self.session.pipeline.schedule.max_per_frame = n as usize;
+    }
+
+    /// Cap on recently-lost markers retried per frame (within the budget).
+    pub fn set_priority_attempts(&mut self, n: u32) {
+        self.session.pipeline.schedule.priority_attempts = n as usize;
+    }
+
     /// Cap the number of simultaneously tracked markers (0 = unlimited).
     /// With 1 the session is exclusive: once a target is acquired, no other
     /// detection runs at all until it is lost — the cheapest and steadiest
@@ -153,15 +175,10 @@ impl Engine {
     }
 
     /// Freeze the focal estimate at `ratio` (f / long side), e.g. from the
-    /// camera's hardware intrinsics and current zoom. A finite `ratio > 0`
-    /// locks; `ratio <= 0` resumes self-calibration. Non-finite input is
-    /// ignored (NaN used to unlock accidentally, since `NaN > 0.0` is false).
+    /// camera's hardware intrinsics and current zoom. Non-finite or
+    /// non-positive values clear the lock and resume self-calibration.
     pub fn set_focal_ratio(&mut self, ratio: f64) {
-        if ratio.is_finite() && ratio > 0.0 {
-            self.session.set_focal_ratio(ratio);
-        } else if ratio.is_finite() {
-            self.session.clear_focal_ratio();
-        }
+        self.session.set_focal_ratio(ratio);
     }
 
     /// Current served focal ratio (f / long side), locked or calibrated.
@@ -227,6 +244,135 @@ impl Engine {
         encode_results(&results, self.session.focal_ratio(), &mut out);
         Ok(out)
     }
+
+    // --- begin/end split: lets an external (GPU) matcher run between the
+    // frame-side feature extraction and the RANSAC/pose tail. The CPU path
+    // (process_rgba / process_yplane) is unchanged and is the fallback.
+
+    /// Phase A on an RGBA frame: tracking + detection scheduling + shared
+    /// feature extraction. Inspect the work with `pending_*` getters, then
+    /// call `process_end` (external matches) or `process_end_cpu`.
+    pub fn process_begin_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        timestamp: f64,
+    ) -> Result<(), JsValue> {
+        let gray = rgba_to_gray(rgba, width as usize, height as usize).map_err(|e| JsValue::from_str(&e))?;
+        self.session.process_begin(&gray, timestamp);
+        Ok(())
+    }
+
+    /// Phase A from a VideoFrame Y plane; see [`process_yplane`](Self::process_yplane).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_begin_yplane(
+        &mut self,
+        y: &[u8],
+        stride: u32,
+        width: u32,
+        height: u32,
+        out_width: u32,
+        out_height: u32,
+        timestamp: f64,
+    ) -> Result<(), JsValue> {
+        let gray = gray_from_y_plane(y, stride as usize, width as usize, height as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let gray = if gray.w == out_width as usize && gray.h == out_height as usize {
+            gray
+        } else {
+            gray.resize_area(out_width as usize, out_height as usize)
+        };
+        self.session.process_begin(&gray, timestamp);
+        Ok(())
+    }
+
+    /// Descriptors of the pending frame, 8 u32 words each (Q × 8).
+    pub fn pending_descriptors(&self) -> Vec<u32> {
+        match self.session.pipeline.pending_features() {
+            Some(f) => {
+                let mut out = Vec::with_capacity(f.descriptors.len() * 8);
+                for d in &f.descriptors {
+                    out.extend_from_slice(&descriptor_words(d));
+                }
+                out
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Marker indices that need detection this frame.
+    pub fn pending_attempts(&self) -> Vec<u32> {
+        self.session.pipeline.pending_attempts().iter().map(|&i| i as u32).collect()
+    }
+
+    /// Trained descriptor count per pending attempt (same order as attempts).
+    pub fn pending_train_counts(&self) -> Vec<u32> {
+        self.session
+            .pipeline
+            .pending_attempts()
+            .iter()
+            .map(|&i| self.session.marker(i).map(|m| m.descriptors.len() as u32).unwrap_or(0))
+            .collect()
+    }
+
+    /// A marker's descriptors as 8 u32 words each (upload once, keep on GPU).
+    pub fn marker_descriptors(&self, index: u32) -> Vec<u32> {
+        match self.session.marker(index as usize) {
+            Some(m) => {
+                let mut out = Vec::with_capacity(m.descriptors.len() * 8);
+                for d in &m.descriptors {
+                    out.extend_from_slice(&descriptor_words(d));
+                }
+                out
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// A marker's descriptor positions as [x, y] f32 pairs (marker space).
+    pub fn marker_positions(&self, index: u32) -> Vec<f32> {
+        match self.session.marker(index as usize) {
+            Some(m) => {
+                let mut out = Vec::with_capacity(m.positions.len() * 2);
+                for &(x, y) in &m.positions {
+                    out.push(x);
+                    out.push(y);
+                }
+                out
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Matching constants: [max distance, ratio, second-best min distance px].
+    pub fn detector_params(&self) -> Vec<f64> {
+        let c = &self.session.pipeline.detector_config;
+        vec![c.match_max_dist as f64, c.match_ratio as f64, c.second_dist_px as f64]
+    }
+
+    /// Phase B with externally computed matches: flat records
+    /// `[marker, query, train, distance]` (u32). Returns the same layout as
+    /// `process_rgba`.
+    pub fn process_end(&mut self, records: &[u32]) -> Vec<f64> {
+        let (chunks, _) = records.as_chunks::<4>();
+        let recs: Vec<MatchRecord> = chunks
+            .iter()
+            .map(|c| MatchRecord { marker: c[0], query: c[1], train: c[2], distance: c[3] })
+            .collect();
+        let results = self.session.process_end(&recs);
+        let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
+        encode_results(&results, self.session.focal_ratio(), &mut out);
+        out
+    }
+
+    /// Phase B with in-engine matching (CPU fallback for the split path).
+    pub fn process_end_cpu(&mut self) -> Vec<f64> {
+        let results = self.session.process_end_cpu();
+        let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
+        encode_results(&results, self.session.focal_ratio(), &mut out);
+        out
+    }
 }
 
 /// Compile an RGBA image into `.tracear` marker bytes.
@@ -265,9 +411,14 @@ mod tests {
         engine.set_focal_ratio(0.9);
         assert!(engine.is_focal_locked());
         assert_eq!(engine.focal_ratio(), 0.9);
+        // Invalid input clears the lock; the last value stays served.
         engine.set_focal_ratio(f64::NAN);
+        assert!(!engine.is_focal_locked());
+        assert_eq!(engine.focal_ratio(), 0.9);
+        engine.set_focal_ratio(0.7);
         assert!(engine.is_focal_locked());
         engine.set_focal_ratio(0.0);
         assert!(!engine.is_focal_locked());
+        assert_eq!(engine.focal_ratio(), 0.7);
     }
 }

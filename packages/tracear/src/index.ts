@@ -13,6 +13,7 @@ import type {
   ErrorMessage,
   FallbackMessage,
   FocalRatioMessage,
+  GpuFallbackMessage,
 } from "./worker";
 import type { TracearErrorCode } from "./worker";
 
@@ -62,6 +63,16 @@ export interface TracearConfig {
    * Derived from hardware intrinsics × zoom, e.g. f_px / max(width, height).
    * Typical range 0.4–2.5; omit to use online self-calibration. */
   initialFocalRatio?: number;
+  /** Try the WebGPU descriptor matcher (default true). The wasm path remains
+   * the fallback and is used automatically when WebGPU is unavailable. */
+  preferGpu?: boolean;
+  /** Max full-detection attempts per frame across lost markers (default 2).
+   * Each attempt matches the frame descriptors against one marker, so this
+   * bounds the matcher work per frame. */
+  maxDetectPerFrame?: number;
+  /** Max recently-lost markers retried per frame, within the budget
+   * (default 2). */
+  priorityAttempts?: number;
 }
 
 /**
@@ -133,6 +144,11 @@ export type TracearEvents = {
     locked: boolean;
     source: "calibration" | "lock" | "unlock";
   };
+  /** The WebGPU matcher failed and the wasm path took over. */
+  gpuFallback: { message: string };
+  /** Every processed frame (including frames where no target was found),
+   * useful for latency diagnostics and benchmarks. */
+  frameProcessed: { ms: number; timestamp: number; width: number; height: number };
   error: { message: string; code?: TracearErrorCode };
 };
 
@@ -167,6 +183,7 @@ export class Tracear {
   private renderQuats: (Quat | null)[] = [];
   private focalRatioValue = 0;
   private focalLockedValue = false;
+  private gpuBackend = false;
   private lastProcessW = 0;
   private lastProcessH = 0;
 
@@ -187,7 +204,9 @@ export class Tracear {
     this.video.style.display = "block";
     this.video.style.width = "100%";
     this.worker.onmessage = (
-      ev: MessageEvent<ResultMessage | ErrorMessage | FallbackMessage | FocalRatioMessage>,
+      ev: MessageEvent<
+        ResultMessage | ErrorMessage | FallbackMessage | FocalRatioMessage | GpuFallbackMessage
+      >,
     ) => {
       if (ev.data.type === "result") {
         const { requestId } = ev.data;
@@ -205,6 +224,9 @@ export class Tracear {
           locked: this.focalLockedValue,
           source: ev.data.locked ? "lock" : "unlock",
         });
+      } else if (ev.data.type === "gpuFallback") {
+        this.gpuBackend = false;
+        this.emitter.emit("gpuFallback", { message: ev.data.message });
       } else if (ev.data.type === "fallback") {
         // The VideoFrame fast path is unusable (format/API) — bitmaps next.
         this.useVideoFramePath = false;
@@ -250,12 +272,21 @@ export class Tracear {
         markers,
         widths,
         maxTracked: config.maxTracked ?? 0,
+        preferGpu: config.preferGpu ?? true,
+        ...(config.maxDetectPerFrame !== undefined
+          ? { maxDetectPerFrame: config.maxDetectPerFrame }
+          : {}),
+        ...(config.priorityAttempts !== undefined
+          ? { priorityAttempts: config.priorityAttempts }
+          : {}),
         ...(config.initialFocalRatio !== undefined ? { focalRatio: config.initialFocalRatio } : {}),
       },
       markers,
     );
     const readyMsg = await ready;
-    return new Tracear(config, worker, readyMsg.markerSizes);
+    const tracker = new Tracear(config, worker, readyMsg.markerSizes);
+    tracker.gpuBackend = readyMsg.gpu;
+    return tracker;
   }
 
   on<K extends keyof TracearEvents>(event: K, cb: (e: TracearEvents[K]) => void): () => void {
@@ -406,6 +437,11 @@ export class Tracear {
   /** Whether the focal ratio is currently locked by the caller. */
   get focalLocked(): boolean {
     return this.focalLockedValue;
+  }
+
+  /** Matcher backend actually in use: WebGPU when available, else wasm. */
+  get backend(): "webgpu" | "wasm" {
+    return this.gpuBackend ? "webgpu" : "wasm";
   }
 
   /**
@@ -597,6 +633,12 @@ export class Tracear {
     this.inflight = false;
     this.lastProcessW = msg.width;
     this.lastProcessH = msg.height;
+    this.emitter.emit("frameProcessed", {
+      ms: msg.ms,
+      timestamp: msg.timestamp,
+      width: msg.width,
+      height: msg.height,
+    });
     // Slot 36 is served on every frame, including not-found frames. Reading
     // it here (instead of only in the found branch) keeps intrinsics() fresh
     // while the target is lost or being re-acquired.

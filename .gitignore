@@ -23,3 +23,6 @@ Thumbs.db
 # Bench artifacts (generated datasets, reports)
 bench/out/
 bench/datasets/generated/
+
+# Editor swap files
+*.swp

@@ -1,6 +1,6 @@
 {
   "name": "@dimerry/tracear-sdk",
-  "version": "0.4.2-photon.1",
+  "version": "0.4.3-photon.1",
   "description": "Maintained TraceAR SDK fork used by PhotonCamera and ar-portrait",
   "type": "module",
   "license": "MIT",
@@ -10,7 +10,15 @@
     "url": "git+https://github.com/Dimerry/TraceAR.git"
   },
   "bugs": "https://github.com/Dimerry/TraceAR/issues",
-  "keywords": ["ar", "webar", "image-tracking", "augmented-reality", "wasm", "computer-vision", "three"],
+  "keywords": [
+    "ar",
+    "webar",
+    "image-tracking",
+    "augmented-reality",
+    "wasm",
+    "computer-vision",
+    "three"
+  ],
   "sideEffects": false,
   "exports": {
     ".": {
@@ -29,7 +37,11 @@
   "bin": {
     "tracear": "bin/tracear.mjs"
   },
-  "files": ["dist", "bin", "README.md"],
+  "files": [
+    "dist",
+    "bin",
+    "README.md"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs"
   },
@@ -47,6 +59,7 @@
   },
   "devDependencies": {
     "@types/three": "^0.170.0",
+    "@webgpu/types": "^0.1.74",
     "three": "^0.170.0",
     "typescript": "^5.5.0"
   }

@@ -5,7 +5,7 @@ All notable changes to `@tracear/sdk` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.3-photon.1] — 2026-12-11
 
 ### Fixed
 
@@ -17,6 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **WebGPU descriptor matcher (optional, wasm fallback).** The detection
+  half of a frame can now be split: `Engine::process_begin_*` extracts the
+  shared frame features and schedules attempts, the worker runs a WGSL
+  Hamming matcher (best/second with the scale-aware spatial veto) on the
+  GPU, and `Engine::process_end(records)` finishes RANSAC, pose and
+  filtering in wasm. `TracearConfig.preferGpu` (default true) toggles it;
+  when WebGPU is unavailable or fails, the same pending frame is finished
+  with `Engine::process_end_cpu()` — no frame is lost. `Tracear.backend`
+  reports `"webgpu" | "wasm"`, with a `gpuFallback` event on mid-session
+  failure. The one-shot `detectImage` path stays on wasm. External match
+  records are treated as untrusted (out-of-range indices are ignored), GPU
+  resources are released on failure/device loss, and the per-marker GPU
+  cache is LRU-bounded.
 - **Focal lock in the TypeScript SDK.** `Tracear.setFocalRatio(ratio)`,
   `clearFocalRatio()`, `initialFocalRatio` config, `focalRatio` / `focalLocked`
   getters and a `focalRatioChange` event. The worker forwards the lock to the

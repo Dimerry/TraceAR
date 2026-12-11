@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TraceAR · Hamming matching: WebGPU vs CPU</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; }
+  table { border-collapse: collapse; margin-top: 12px; }
+  th, td { border: 1px solid #ccc; padding: 4px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  .ok { color: #0a7a2f; } .bad { color: #b00; }
+</style>
+</head>
+<body>
+<h1>Hamming matching: WebGPU vs CPU</h1>
+<p id="status">running…</p>
+<table id="out">
+  <thead><tr>
+    <th>Q × T</th><th>comparisons</th><th>CPU ms</th><th>GPU compute ms</th>
+    <th>GPU total ms</th><th>GPU speedup (total)</th><th>parity</th>
+  </tr></thead>
+  <tbody></tbody>
+</table>
+<script type="module">
+// Exhaustive 256-bit Hamming matching (best + second best per query), the
+// workload that dominates TraceAR detection. Measures phone CPU (JS) against
+// phone WebGPU for identical data. Results POST to /result (server.py).
+const WORDS = 8;
+const REPEAT = 5;
+const SIZES = [
+  { Q: 350, T: 2000 },
+  { Q: 1400, T: 2000 },
+  { Q: 1400, T: 8000 },
+  { Q: 1400, T: 32000 },
+  // Multi-target comparison: ~2000 descriptors per marker, Q shared across
+  // markers. CPU is measured at 8 targets, GPU at 40 targets.
+  { Q: 1400, T: 16000, label: "8 targets" },
+  { Q: 1400, T: 80000, label: "40 targets" },
+  { Q: 1400, T: 100000, label: "50 targets" },
+  // 50 targets of 512 px markers: measured featureCount T = 1393 each.
+  { Q: 1400, T: 69650, label: "50 targets · 512px" },
+];
+
+const statusEl = document.getElementById("status");
+const tbody = document.querySelector("#out tbody");
+
+function xorshift(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5; s >>>= 0;
+    return s;
+  };
+}
+
+function makeData(Q, T) {
+  const rnd = xorshift(0x12345678);
+  const q = new Uint32Array(Q * WORDS);
+  for (let i = 0; i < q.length; i++) q[i] = rnd();
+  const t = new Uint32Array(T * WORDS);
+  for (let i = 0; i < t.length; i++) t[i] = rnd();
+  return { q, t };
+}
+
+function popcount(x) {
+  x -= (x >> 1) & 0x55555555;
+  x = (x & 0x33333333) + ((x >> 2) & 0x33333333);
+  x = (x + (x >> 4)) & 0x0f0f0f0f;
+  return (x * 0x01010101) >>> 24;
+}
+
+function cpuMatch(q, t, Q, T) {
+  const out = new Uint32Array(Q * 2);
+  for (let qi = 0; qi < Q; qi++) {
+    let b = 0xffffffff, s = 0xffffffff;
+    const base = qi * WORDS;
+    for (let ti = 0; ti < T; ti++) {
+      let d = 0;
+      const tb = ti * WORDS;
+      for (let w = 0; w < WORDS; w++) d += popcount(q[base + w] ^ t[tb + w]);
+      if (d < b) { s = b; b = d; } else if (d < s) s = d;
+    }
+    out[qi * 2] = b;
+    out[qi * 2 + 1] = s;
+  }
+  return out;
+}
+
+const WGSL = `
+struct Params { q: u32, t: u32, words: u32, pad: u32 };
+@group(0) @binding(0) var<storage, read> qdesc: array<u32>;
+@group(0) @binding(1) var<storage, read> tdesc: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+var<workgroup> best: array<u32, 256>;
+var<workgroup> second: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let qi = wid.x;
+  var b = 0xffffffffu;
+  var s = 0xffffffffu;
+  let base = qi * params.words;
+  for (var ti = lid.x; ti < params.t; ti = ti + 256u) {
+    var d = 0u;
+    let tb = ti * params.words;
+    for (var w = 0u; w < params.words; w = w + 1u) {
+      d = d + countOneBits(qdesc[base + w] ^ tdesc[tb + w]);
+    }
+    if (d < b) { s = b; b = d; } else if (d < s) { s = d; }
+  }
+  best[lid.x] = b;
+  second[lid.x] = s;
+  workgroupBarrier();
+  for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+    if (lid.x < stride) {
+      let b2 = best[lid.x + stride];
+      let s2 = second[lid.x + stride];
+      let m1 = min(best[lid.x], b2);
+      let m2 = min(max(best[lid.x], b2), min(second[lid.x], s2));
+      best[lid.x] = m1;
+      second[lid.x] = m2;
+    }
+    workgroupBarrier();
+  }
+  if (lid.x == 0u) {
+    out[qi * 2u] = best[0];
+    out[qi * 2u + 1u] = second[0];
+  }
+}
+`;
+
+async function initGpu() {
+  if (!navigator.gpu) return null;
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) return null;
+  const device = await adapter.requestDevice();
+  const module = device.createShaderModule({ code: WGSL });
+  const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
+  return { device, pipeline, adapterInfo: adapter.info ?? null };
+}
+
+function makeGpuRunner(gpu) {
+  const { device, pipeline } = gpu;
+  return async function gpuMatch(q, t, Q, T) {
+    const qbuf = device.createBuffer({ size: q.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const tbuf = device.createBuffer({ size: t.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const outbuf = device.createBuffer({ size: Q * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const stage = device.createBuffer({ size: Q * 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const params = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(qbuf, 0, q);
+    device.queue.writeBuffer(tbuf, 0, t);
+    device.queue.writeBuffer(params, 0, new Uint32Array([Q, T, WORDS, 0]));
+    const bind = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: qbuf } },
+        { binding: 1, resource: { buffer: tbuf } },
+        { binding: 2, resource: { buffer: outbuf } },
+        { binding: 3, resource: { buffer: params } },
+      ],
+    });
+    let computeMs = 0, totalMs = 0;
+    let result = null;
+    for (let r = 0; r < REPEAT; r++) {
+      const t0 = performance.now();
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bind);
+      pass.dispatchWorkgroups(Q);
+      pass.end();
+      enc.copyBufferToBuffer(outbuf, 0, stage, 0, Q * 8);
+      device.queue.submit([enc.finish()]);
+      const t1 = performance.now();
+      await device.queue.onSubmittedWorkDone();
+      const t2 = performance.now();
+      await stage.mapAsync(GPUMapMode.READ);
+      const view = new Uint32Array(stage.getMappedRange().slice(0));
+      stage.unmap();
+      const t3 = performance.now();
+      computeMs += t2 - t1;
+      totalMs += t3 - t0;
+      result = view;
+    }
+    qbuf.destroy(); tbuf.destroy(); outbuf.destroy(); stage.destroy(); params.destroy();
+    return { result, computeMs: computeMs / REPEAT, totalMs: totalMs / REPEAT };
+  };
+}
+
+function median(a) {
+  const s = [...a].sort((x, y) => x - y);
+  return s[Math.floor(s.length / 2)];
+}
+
+async function post(kind, data) {
+  try {
+    await fetch("/result", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind, ua: navigator.userAgent, t: new Date().toISOString(), ...data }),
+    });
+  } catch (e) { /* offline: results stay on screen */ }
+}
+
+function row(cells, cls) {
+  const tr = document.createElement("tr");
+  for (const c of cells) {
+    const td = document.createElement("td");
+    td.textContent = String(c);
+    if (cls) td.className = cls;
+    tr.appendChild(td);
+  }
+  tbody.appendChild(tr);
+}
+
+(async () => {
+  const gpu = await initGpu();
+  statusEl.textContent = gpu
+    ? "WebGPU ready · adapter: " + JSON.stringify(gpu.adapterInfo)
+    : "WebGPU unavailable (or blocked in this context) — CPU only";
+  const gpuMatch = gpu ? makeGpuRunner(gpu) : null;
+  const results = [];
+  for (const { Q, T, label } of SIZES) {
+    const { q, t } = makeData(Q, T);
+    const cpuRuns = [];
+    let cpuRef = null;
+    for (let r = 0; r < REPEAT; r++) {
+      const t0 = performance.now();
+      cpuRef = cpuMatch(q, t, Q, T);
+      cpuRuns.push(performance.now() - t0);
+    }
+    const cpuMs = median(cpuRuns);
+    let gpuCompute = null, gpuTotal = null, parity = "n/a";
+    if (gpuMatch) {
+      const g = await gpuMatch(q, t, Q, T);
+      gpuCompute = g.computeMs;
+      gpuTotal = g.totalMs;
+      parity = "?";
+      let same = true;
+      for (let i = 0; i < cpuRef.length; i++) if (cpuRef[i] !== g.result[i]) { same = false; break; }
+      parity = same ? "ok" : "MISMATCH";
+    }
+    const speedup = gpuTotal ? (cpuMs / gpuTotal) : null;
+    row(
+      [`${label ? label + " · " : ""}${Q} × ${T}`, (Q * T).toLocaleString(),
+       cpuMs.toFixed(2), gpuCompute?.toFixed(2) ?? "–", gpuTotal?.toFixed(2) ?? "–",
+       speedup ? speedup.toFixed(2) + "×" : "–", parity],
+      parity === "MISMATCH" ? "bad" : parity === "ok" ? "ok" : undefined,
+    );
+    results.push({ Q, T, comparisons: Q * T, cpuMs, gpuComputeMs: gpuCompute, gpuTotalMs: gpuTotal, speedup, parity });
+  }
+  await post("matching", { webgpu: !!gpu, results });
+  statusEl.textContent = "done";
+})();
+</script>
+</body>
+</html>

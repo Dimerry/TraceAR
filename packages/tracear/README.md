@@ -151,6 +151,14 @@ filtering with a rotation-ambiguity prior in the pose solver, and rendering
 blends filtered↔raw by instantaneous speed: frozen when still, glued when
 moving.
 
+Detection matching is the one stage that can also run on the GPU: when
+WebGPU is available the worker runs the Hamming search (best/second plus the
+scale-aware ratio test) in a WGSL compute shader, then hands only the
+surviving candidate matches back to wasm for RANSAC, pose and filtering. The
+wasm path is the fallback, so behavior is identical where WebGPU is missing.
+Check `tracker.backend` (`"webgpu" | "wasm"`) or disable it with
+`preferGpu: false`.
+
 ## License
 
 MIT — free for commercial use. Source: [github.com/CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR).

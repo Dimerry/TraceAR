@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TraceAR · live full-frame GPU vs CPU</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; }
+  table { border-collapse: collapse; margin-top: 12px; }
+  th, td { border: 1px solid #ccc; padding: 4px 10px; text-align: right; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+</style>
+</head>
+<body>
+<h1>Live full-frame: WebGPU vs wasm</h1>
+<p>
+  Drives the real SDK pipeline with a synthetic canvas stream (getUserMedia
+  is stubbed, so no camera or permission is needed). Rounds are interleaved
+  and the config order is reversed every round, then per-frame times are
+  aggregated and the <b>minimum</b> is reported: it is the least
+  thermal-throttled measurement and the only fair cross-config statistic on
+  a phone. <b>hidden</b> targets force detection every frame.
+</p>
+<p id="status">running…</p>
+<table id="out">
+  <thead><tr>
+    <th>config</th><th>backend</th><th>frames</th><th>min ms</th><th>median ms</th><th>p95 ms</th>
+  </tr></thead>
+  <tbody></tbody>
+</table>
+<script type="module">
+import { Tracear } from "/packages/tracear/dist/index.js";
+import { compileImage } from "/packages/tracear/dist/compiler.js";
+
+const FRAMES_PER_RUN = 8;
+const ROUNDS = 2;
+const CONFIGS = [
+  { preferGpu: false, markers: 8, budget: 8 },
+  { preferGpu: true, markers: 8, budget: 8 },
+  { preferGpu: true, markers: 16, budget: 16 },
+  { preferGpu: false, markers: 16, budget: 16 },
+];
+
+const statusEl = document.getElementById("status");
+const tbody = document.querySelector("#out tbody");
+
+function xorshift(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5; s >>>= 0;
+    return s;
+  };
+}
+
+function makeMarkerCanvas(size, seed = 7) {
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const ctx = c.getContext("2d");
+  const rnd = xorshift(seed);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, size, size);
+  for (let i = 0; i < 160; i++) {
+    const s = size * (0.01 + ((rnd() % 1000) / 1000) * 0.12);
+    const x = ((rnd() % 1000) / 1000) * (size - s);
+    const y = ((rnd() % 1000) / 1000) * (size - s);
+    ctx.fillStyle = `rgb(${rnd() % 256},${rnd() % 256},${rnd() % 256})`;
+    const kind = rnd() % 3;
+    if (kind === 0) ctx.fillRect(x, y, s, s);
+    else if (kind === 1) { ctx.beginPath(); ctx.arc(x + s / 2, y + s / 2, s / 2, 0, Math.PI * 2); ctx.fill(); }
+    else { ctx.beginPath(); ctx.moveTo(x, y + s); ctx.lineTo(x + s / 2, y); ctx.lineTo(x + s, y + s); ctx.closePath(); ctx.fill(); }
+  }
+  return c;
+}
+
+function drawScene(ctx, marker, w, h, visible, rnd) {
+  ctx.fillStyle = "#444";
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < 120; i++) {
+    const s = 5 + (rnd() % 60);
+    ctx.fillStyle = `rgb(${60 + rnd() % 120},${60 + rnd() % 120},${60 + rnd() % 120})`;
+    ctx.fillRect(((rnd() % 1000) / 1000) * w, ((rnd() % 1000) / 1000) * h, s, s);
+  }
+  if (!visible) return;
+  const scale = (w * 0.45) / marker.width;
+  ctx.save();
+  ctx.translate(w / 2, h / 2);
+  ctx.rotate(((rnd() % 1000) / 1000 - 0.5) * 0.4);
+  ctx.scale(scale, scale);
+  ctx.drawImage(marker, -marker.width / 2, -marker.height / 2);
+  ctx.restore();
+}
+
+function stats(a) {
+  const s = [...a].sort((x, y) => x - y);
+  return {
+    n: s.length,
+    min: s[0] ?? NaN,
+    median: s[Math.floor(s.length / 2)] ?? NaN,
+    p95: s[Math.floor(s.length * 0.95)] ?? NaN,
+  };
+}
+
+async function post(kind, data) {
+  try {
+    await fetch("/result", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind, ua: navigator.userAgent, t: new Date().toISOString(), ...data }),
+    });
+  } catch (e) { /* offline */ }
+}
+
+const container = document.createElement("div");
+document.body.appendChild(container);
+
+const marker = makeMarkerCanvas(512);
+const { data: markerBytes } = await compileImage(marker);
+
+const W = 640, H = 480;
+const canvas = document.createElement("canvas");
+canvas.width = W;
+canvas.height = H;
+const ctx = canvas.getContext("2d");
+
+// Test double: the SDK opens the camera through getUserMedia; hand it the
+// synthetic canvas stream instead so no camera or permission is involved.
+let currentStream = null;
+navigator.mediaDevices.getUserMedia = async () => currentStream;
+
+async function run(cfg) {
+  const rnd = xorshift(0xbeef);
+  let tracker = null;
+  let drawing = true;
+  const pump = () => {
+    if (!drawing) return;
+    drawScene(ctx, marker, W, H, false, rnd);
+    requestAnimationFrame(pump);
+  };
+  try {
+    currentStream = canvas.captureStream(30);
+    pump(); // frames must flow before start() can wait for video metadata
+    tracker = await Tracear.create({
+      container,
+      // The same compiled marker N times: detection cost per attempt is
+      // identical and hidden targets never reach duplicate suppression.
+      targets: Array.from({ length: cfg.markers }, () => markerBytes),
+      maxProcessSize: 640,
+      preferGpu: cfg.preferGpu,
+      maxDetectPerFrame: cfg.budget,
+      priorityAttempts: 0,
+    });
+    await tracker.start();
+
+    const times = [];
+    const offFrame = tracker.on("frameProcessed", (e) => times.push(e.ms));
+    const deadline = performance.now() + 180000;
+    while (times.length < FRAMES_PER_RUN && performance.now() < deadline) {
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    drawing = false;
+    offFrame();
+    return { backend: tracker.backend, times };
+  } catch (e) {
+    return { error: String(e.message ?? e), times: [] };
+  } finally {
+    drawing = false;
+    tracker?.dispose();
+  }
+}
+
+const acc = CONFIGS.map(() => ({ backend: "?", times: [] }));
+const errors = [];
+for (let round = 0; round < ROUNDS; round++) {
+  // Reverse the order every round so no config always runs first/last.
+  const order = round % 2 === 0 ? CONFIGS.map((_, i) => i) : CONFIGS.map((_, i) => CONFIGS.length - 1 - i);
+  for (const ci of order) {
+    const cfg = CONFIGS[ci];
+    const label = `${cfg.markers} targets / budget ${cfg.budget} · ${cfg.preferGpu ? "webgpu" : "wasm"}`;
+    statusEl.textContent = `round ${round + 1}/${ROUNDS} · ${label}…`;
+    const r = await run(cfg);
+    acc[ci].backend = r.backend ?? (cfg.preferGpu ? "webgpu?" : "wasm");
+    if (r.error) errors.push({ config: label, error: r.error });
+    acc[ci].times.push(...r.times);
+  }
+}
+
+const summary = CONFIGS.map((cfg, ci) => {
+  const st = stats(acc[ci].times);
+  const tr = document.createElement("tr");
+  for (const txt of [
+    `${cfg.markers} targets / budget ${cfg.budget}`,
+    acc[ci].backend,
+    st.n,
+    st.min.toFixed(2),
+    st.median.toFixed(2),
+    st.p95.toFixed(2),
+  ]) {
+    const td = document.createElement("td");
+    td.textContent = String(txt);
+    tr.appendChild(td);
+  }
+  tbody.appendChild(tr);
+  return { markers: cfg.markers, budget: cfg.budget, preferGpu: cfg.preferGpu, backend: acc[ci].backend, ...st };
+});
+
+statusEl.textContent = "done";
+await post("live-gpu-cpu", { rounds: ROUNDS, framesPerRun: FRAMES_PER_RUN, summary, errors });
+</script>
+</body>
+</html>

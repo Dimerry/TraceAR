@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TraceAR · GPU matcher parity (WGSL vs reference)</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; }
+  .ok { color: #0a7a2f; } .bad { color: #b00; }
+  table { border-collapse: collapse; margin-top: 12px; }
+  th, td { border: 1px solid #ccc; padding: 4px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+</style>
+</head>
+<body>
+<h1>GPU matcher parity</h1>
+<p>
+  Runs the exact <code>matcher.wgsl</code> shipped in the SDK against a JS
+  reference of the CPU semantics (max distance, scale-aware ratio test with
+  the spatial veto, best train index) on random descriptor sets with random
+  marker-space positions.
+</p>
+<p id="status">running…</p>
+<table id="out">
+  <thead><tr><th>Q × T</th><th>accepted (GPU/CPU)</th><th>mismatches</th><th>result</th></tr></thead>
+  <tbody></tbody>
+</table>
+<script type="module">
+import { MATCH_WGSL } from "/packages/tracear/dist/matcher.wgsl.js";
+
+const CASES = [
+  { Q: 64, T: 500 },
+  { Q: 128, T: 2000 },
+  { Q: 256, T: 4000 },
+];
+const MAX_DIST = 64;
+const RATIO = 0.8;
+const SECOND_PX = 8;
+
+const statusEl = document.getElementById("status");
+const tbody = document.querySelector("#out tbody");
+
+function xorshift(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5; s >>>= 0;
+    return s;
+  };
+}
+
+function popcount(x) {
+  x -= (x >> 1) & 0x55555555;
+  x = (x & 0x33333333) + ((x >> 2) & 0x33333333);
+  x = (x + (x >> 4)) & 0x0f0f0f0f;
+  return (x * 0x01010101) >>> 24;
+}
+
+function reference(q, t, pos, Q, T) {
+  const out = [];
+  for (let qi = 0; qi < Q; qi++) {
+    let best = 0xffffffff, bestI = 0;
+    for (let ti = 0; ti < T; ti++) {
+      let d = 0;
+      for (let w = 0; w < 8; w++) d += popcount(q[qi * 8 + w] ^ t[ti * 8 + w]);
+      if (d < best) { best = d; bestI = ti; }
+    }
+    let second = 0xffffffff;
+    const bx = pos[bestI * 2], by = pos[bestI * 2 + 1];
+    for (let ti = 0; ti < T; ti++) {
+      const dx = pos[ti * 2] - bx, dy = pos[ti * 2 + 1] - by;
+      if (dx * dx + dy * dy <= SECOND_PX * SECOND_PX) continue;
+      let d = 0;
+      for (let w = 0; w < 8; w++) d += popcount(q[qi * 8 + w] ^ t[ti * 8 + w]);
+      if (d < second) second = d;
+    }
+    const accepted =
+      best <= MAX_DIST && (second === 0xffffffff || best < RATIO * second) ? 1 : 0;
+    out.push([accepted, bestI, best]);
+  }
+  return out;
+}
+
+async function run() {
+  if (!navigator.gpu) {
+    statusEl.textContent = "WebGPU unavailable";
+    return;
+  }
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  const module = device.createShaderModule({ code: MATCH_WGSL });
+  const info = await module.getCompilationInfo();
+  const err = info.messages.find((m) => m.type === "error");
+  if (err) {
+    statusEl.textContent = `WGSL compile error (line ${err.lineNum}): ${err.message}`;
+    return;
+  }
+  const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
+  const results = [];
+  for (const { Q, T } of CASES) {
+    const rnd = xorshift(0xabcdef01);
+    const q = new Uint32Array(Q * 8), t = new Uint32Array(T * 8), pos = new Float32Array(T * 2);
+    for (let i = 0; i < q.length; i++) q[i] = rnd();
+    for (let i = 0; i < t.length; i++) t[i] = rnd();
+    for (let i = 0; i < T; i++) { pos[i * 2] = (rnd() % 1000) / 10; pos[i * 2 + 1] = (rnd() % 1000) / 10; }
+    // Near-duplicates: every 4th query is a train descriptor with 1-3 bits
+    // flipped, so the accept path (ratio test, best train index) is covered
+    // too, not just rejection.
+    for (let qi = 0; qi < Q; qi += 4) {
+      const ti = rnd() % T;
+      for (let w = 0; w < 8; w++) q[qi * 8 + w] = t[ti * 8 + w];
+      const flips = 1 + (rnd() % 3);
+      for (let k = 0; k < flips; k++) {
+        const bit = rnd() % 256;
+        q[qi * 8 + (bit >> 5)] ^= 1 << (bit & 31);
+      }
+    }
+
+    const qbuf = device.createBuffer({ size: q.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const tbuf = device.createBuffer({ size: t.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const pbuf = device.createBuffer({ size: pos.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const obuf = device.createBuffer({ size: Q * 12, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const sbuf = device.createBuffer({ size: Q * 12, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const ubuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(qbuf, 0, q);
+    device.queue.writeBuffer(tbuf, 0, t);
+    device.queue.writeBuffer(pbuf, 0, pos);
+    const u = new ArrayBuffer(16), dv = new DataView(u);
+    dv.setUint32(0, T, true); dv.setUint32(4, MAX_DIST, true);
+    dv.setFloat32(8, RATIO, true); dv.setFloat32(12, SECOND_PX * SECOND_PX, true);
+    device.queue.writeBuffer(ubuf, 0, u);
+
+    const bind = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: qbuf } },
+        { binding: 1, resource: { buffer: tbuf } },
+        { binding: 2, resource: { buffer: pbuf } },
+        { binding: 3, resource: { buffer: obuf } },
+        { binding: 4, resource: { buffer: ubuf } },
+      ],
+    });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bind);
+    pass.dispatchWorkgroups(Q);
+    pass.end();
+    enc.copyBufferToBuffer(obuf, 0, sbuf, 0, Q * 12);
+    device.queue.submit([enc.finish()]);
+    await sbuf.mapAsync(GPUMapMode.READ);
+    const gpuOut = new Uint32Array(sbuf.getMappedRange().slice(0));
+    sbuf.unmap();
+
+    const ref = reference(q, t, pos, Q, T);
+    let mismatches = 0, acceptedGpu = 0, acceptedCpu = 0;
+    for (let qi = 0; qi < Q; qi++) {
+      const [a, bi, bd] = ref[qi];
+      if (a) acceptedCpu++;
+      if (gpuOut[qi * 3]) acceptedGpu++;
+      if (gpuOut[qi * 3] !== a || (a && (gpuOut[qi * 3 + 1] !== bi || gpuOut[qi * 3 + 2] !== bd))) mismatches++;
+    }
+    const ok = mismatches === 0;
+    const tr = document.createElement("tr");
+    for (const [txt, cls] of [[`${Q} × ${T}`, ""], [`${acceptedGpu} / ${acceptedCpu}`, ""], [String(mismatches), ok ? "" : "bad"], [ok ? "ok" : "MISMATCH", ok ? "ok" : "bad"]]) {
+      const td = document.createElement("td");
+      td.textContent = txt;
+      if (cls) td.className = cls;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+    results.push({ Q, T, acceptedGpu, acceptedCpu, mismatches });
+    qbuf.destroy(); tbuf.destroy(); pbuf.destroy(); obuf.destroy(); sbuf.destroy(); ubuf.destroy();
+  }
+  statusEl.textContent = "done";
+  try {
+    await fetch("/result", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind: "matcher-parity", ua: navigator.userAgent, t: new Date().toISOString(), results }),
+    });
+  } catch (e) { /* offline */ }
+}
+
+run();
+</script>
+</body>
+</html>

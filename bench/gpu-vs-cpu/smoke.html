@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh">
+<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>TraceAR smoke</title></head>
+<body>
+<h1>Smoke: create → detectImage → status</h1>
+<pre id="log">running…</pre>
+<script type="module">
+import { Tracear } from "/packages/tracear/dist/index.js";
+import { compileImage } from "/packages/tracear/dist/compiler.js";
+
+const logEl = document.getElementById("log");
+const lines = [];
+const log = (s) => {
+  lines.push(`${new Date().toISOString().slice(11, 19)} ${s}`);
+  logEl.textContent = lines.join("\n");
+};
+
+async function post(data) {
+  try {
+    await fetch("/result", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind: "smoke", ua: navigator.userAgent, t: new Date().toISOString(), ...data }),
+    });
+  } catch (e) { /* offline */ }
+}
+
+try {
+  log("navigator.gpu: " + !!navigator.gpu);
+  const c = document.createElement("canvas");
+  c.width = c.height = 512;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 160; i++) {
+    ctx.fillStyle = `rgb(${(i * 37) % 256},${(i * 91) % 256},${(i * 53) % 256})`;
+    ctx.fillRect((i * 41) % 480, (i * 73) % 480, 20 + (i % 5) * 8, 20 + (i % 7) * 6);
+  }
+  const { data } = await compileImage(c);
+  const featureCount = data[16] | (data[17] << 8) | (data[18] << 16) | (data[19] << 24);
+  log("marker compiled: " + data.length + " bytes, featureCount(T)=" + (featureCount >>> 0));
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const t0 = performance.now();
+  const tracker = await Tracear.create({ container, targets: [data], preferGpu: true });
+  log(`create: ${(performance.now() - t0).toFixed(0)} ms, backend=${tracker.backend}`);
+  const out = await tracker.detectImage(c);
+  log("detectImage: " + JSON.stringify(out[0] ? { inliers: out[0].inliers, matches: out[0].matches } : null));
+  tracker.dispose();
+  log("dispose ok");
+  await post({ ok: true, backend: out[0] ? tracker.backend : "n/a", lines });
+} catch (e) {
+  log("ERROR: " + (e?.stack ?? e));
+  await post({ ok: false, error: String(e?.message ?? e), lines });
+}
+</script>
+</body>
+</html>
