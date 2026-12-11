@@ -37,6 +37,16 @@ TraceAR 是一个面向移动端的**平面图像目标跟踪引擎**：把一�
 
 ## 快速开始
 
+### 3D Demo（示例应用）
+
+同级的 `TraceAR-3D-Demo` 是一个展示性项目：用**同一张照片**同时做两件事——TraceAR 生成标记并负责识别/位姿，SHARP 生成 3D Gaussian Splatting（3DGS）；浏览器里用 `@mkkellogg/gaussian-splats-3d` 把 3DGS 内容贴回照片，并支持陀螺仪 + 摇杆探索。
+
+- 前端：Vite + TypeScript；SDK 以内置预编译 wasm 的形式随 demo 提供。
+- 后端：FastAPI，提供 OpenVINO（CPU / Intel Arc）与 PyTorch（CUDA / CPU）两条 3DGS 推理路径。
+- 注意：demo 不包含 Apple `ml-sharp` 源码、模型权重或转换产物，需要自行准备并遵守其许可；SHARP 模型为研究用途。该 demo 属于实验性尝试，陀螺仪 + 摇杆探索存在漂移，WebXR/ARCore 路线已放弃。
+
+详见 `TraceAR-3D-Demo/README.md`。
+
 ### 安装
 
 本项目通过 GitHub Release 以 tarball 发布（附 sha256），不发布到 npm：
@@ -162,16 +172,6 @@ tracker.on("frameProcessed", ({ ms }) => { /* 每帧 worker 耗时，含未命�
 
 - 无 WebGPU（旧 Android / iOS < 26）或 shader 失败时自动回退 wasm，并且**同一帧不会丢失**；`detectImage()` 一次性检测仍走 wasm。
 - 实测（Honor WIN / Adreno / Chrome 158）：WGSL 与 CPU 参考实现逐位一致；匹配阶段在高比较量下快 20–50×（50 个 512px 目标约 9750 万次比较，GPU 47 ms）；整帧检测端到端提升约 1.4–1.7×（取多次交错运行的最小值），跟踪路径无收益。
-
-## 3D Demo
-
-同级的 `TraceAR-3D-Demo` 是一个展示性项目：用**同一张照片**同时做两件事——TraceAR 生成标记并负责识别/位姿，SHARP 生成 3D Gaussian Splatting（3DGS）；浏览器里用 `@mkkellogg/gaussian-splats-3d` 把 3DGS 内容贴回照片，并支持陀螺仪 + 摇杆探索。
-
-- 前端：Vite + TypeScript；SDK 以内置预编译 wasm 的形式随 demo 提供。
-- 后端：FastAPI，提供 OpenVINO（CPU / Intel Arc）与 PyTorch（CUDA / CPU）两条 3DGS 推理路径。
-- 注意：demo 不包含 Apple `ml-sharp` 源码、模型权重或转换产物，需要自行准备并遵守其许可；SHARP 模型为研究用途。该 demo 属于实验性尝试，陀螺仪 + 摇杆探索存在漂移，WebXR/ARCore 路线已放弃。
-
-详见 `TraceAR-3D-Demo/README.md`。
 
 ## 构建与测试
 
