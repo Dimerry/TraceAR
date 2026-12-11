@@ -77,15 +77,20 @@ impl Session {
         self.pipeline.marker_count()
     }
 
-    /// Current focal estimate as f / frame_width.
+    /// Current focal estimate as f / long side of the frame.
     pub fn focal_ratio(&self) -> f64 {
         self.focal.estimate()
     }
 
     /// Freezes the focal estimate at `ratio` (hardware focal × current zoom).
-    /// Observations are ignored until [`clear_focal_ratio`](Self::clear_focal_ratio).
+    /// Non-finite or non-positive values clear the lock and resume
+    /// self-calibration. Observations are ignored while locked.
     pub fn set_focal_ratio(&mut self, ratio: f64) {
-        self.focal.lock(ratio);
+        if ratio.is_finite() && ratio > 0.0 {
+            self.focal.lock(ratio);
+        } else {
+            self.focal.unlock();
+        }
     }
 
     /// Resumes focal self-calibration.

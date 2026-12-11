@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Focal lock lifecycle.** `Session::set_focal_ratio` now clears the lock for
+  non-positive/non-finite values, matching the wasm/JNI wrappers. A changed
+  lock discards calibration samples from the previous zoom level or lens, and
+  clearing a lock keeps the last locked value served until fresh observations
+  replace it.
+
 ## [0.4.2-photon.1] — 2026-12-08
 
 ### Added
