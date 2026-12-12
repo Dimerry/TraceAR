@@ -13,10 +13,9 @@
 //! 2-target one — only time-to-first-acquire of an idle target grows.
 
 use crate::detector::{
-    detect_marker_from_candidates, detect_marker_in, extract_frame_features_into, DetectorConfig,
+    detect_marker_from_candidates, detect_marker_in, extract_frame_features, DetectorConfig,
     FrameFeatures,
 };
-use crate::features::FeatureScratch;
 use crate::homography::quad_sane;
 use crate::image::GrayImage;
 use crate::marker::CompiledMarker;
@@ -494,10 +493,6 @@ pub struct Pipeline {
     frame_index: u64,
     /// Diagnostic: marker indices that attempted full detection last frame.
     pub last_detect_indices: Vec<usize>,
-    /// Reused frame features (positions/descriptors) for detection.
-    features: FrameFeatures,
-    /// Reused pyramid + FAST/BRIEF scratch.
-    feature_scratch: FeatureScratch,
     /// Frame split across `process_begin` / `process_end` (external matching).
     pending: Option<PendingFrame>,
 }
@@ -518,8 +513,6 @@ impl Pipeline {
             priority_cursor: 0,
             frame_index: 0,
             last_detect_indices: Vec::new(),
-            features: FrameFeatures::default(),
-            feature_scratch: FeatureScratch::default(),
             pending: None,
         }
     }
@@ -573,19 +566,12 @@ impl Pipeline {
 
     /// Stateless one-shot detection on a still image (detectImage API).
     /// Frame features are extracted once and shared across all markers.
-    pub fn detect_only(&mut self, frame: &GrayImage) -> Vec<PipelineResult> {
-        self.features.clear();
-        extract_frame_features_into(
-            frame,
-            &self.detector_config,
-            &mut self.features,
-            &mut self.feature_scratch,
-        );
-        let feats = &self.features;
+    pub fn detect_only(&self, frame: &GrayImage) -> Vec<PipelineResult> {
+        let feats = extract_frame_features(frame, &self.detector_config);
         let mut results: Vec<PipelineResult> = self
             .markers
             .iter()
-            .map(|m| match detect_marker_in(m, feats, &self.detector_config) {
+            .map(|m| match detect_marker_in(m, &feats, &self.detector_config) {
                 Some(d) => PipelineResult {
                     status: MarkerStatus::Detected,
                     homography: Some(d.homography),
@@ -636,16 +622,11 @@ impl Pipeline {
             .map(|r| r.clone().unwrap_or_else(not_found))
             .collect();
         self.last_detect_indices = attempts.clone();
-        let mut feats = std::mem::take(&mut self.features);
-        feats.clear();
-        if !attempts.is_empty() {
-            extract_frame_features_into(
-                frame,
-                &self.detector_config,
-                &mut feats,
-                &mut self.feature_scratch,
-            );
-        }
+        let feats = if attempts.is_empty() {
+            FrameFeatures { positions: Vec::new(), descriptors: Vec::new() }
+        } else {
+            extract_frame_features(frame, &self.detector_config)
+        };
         self.pending = Some(PendingFrame { t, feats, attempts, tracked_out: out, tracked_count });
         tracked_snapshot
     }
@@ -666,22 +647,15 @@ impl Pipeline {
     /// worker. Extracts frame features once, returns raw detections (no
     /// scheduling and no duplicate suppression; the tracking engine owns
     /// those).
-    pub fn detect_frame(&mut self, frame: &GrayImage, attempts: &[usize]) -> Vec<DetectionRecord> {
+    pub fn detect_frame(&self, frame: &GrayImage, attempts: &[usize]) -> Vec<DetectionRecord> {
         if attempts.is_empty() {
             return Vec::new();
         }
-        self.features.clear();
-        extract_frame_features_into(
-            frame,
-            &self.detector_config,
-            &mut self.features,
-            &mut self.feature_scratch,
-        );
-        let feats = &self.features;
+        let feats = extract_frame_features(frame, &self.detector_config);
         let mut out = Vec::with_capacity(attempts.len());
         for &i in attempts {
             let Some(marker) = self.markers.get(i) else { continue };
-            if let Some(d) = detect_marker_in(marker, feats, &self.detector_config) {
+            if let Some(d) = detect_marker_in(marker, &feats, &self.detector_config) {
                 out.push(DetectionRecord {
                     marker: i as u32,
                     homography: d.homography,
@@ -843,15 +817,14 @@ impl Pipeline {
     /// Phase B with in-engine (CPU) matching: the original behavior.
     pub fn process_end_cpu(&mut self) -> Vec<PipelineResult> {
         let Some(p) = self.pending.take() else { return Vec::new() };
-        let PendingFrame { t, feats, attempts, tracked_out, tracked_count } = p;
-        let mut out = tracked_out;
-        let mut tracked_now = tracked_count;
-        for &i in &attempts {
+        let mut out = p.tracked_out;
+        let mut tracked_now = p.tracked_count;
+        for &i in &p.attempts {
             if self.schedule.max_tracked > 0 && tracked_now >= self.schedule.max_tracked {
                 break;
             }
-            if let Some(d) = detect_marker_in(&self.markers[i], &feats, &self.detector_config) {
-                self.states[i] = Some(TrackState::new(d.homography, t));
+            if let Some(d) = detect_marker_in(&self.markers[i], &p.feats, &self.detector_config) {
+                self.states[i] = Some(TrackState::new(d.homography, p.t));
                 self.lost_age[i] = 0;
                 tracked_now += 1;
                 out[i] = Some(PipelineResult {
@@ -863,7 +836,6 @@ impl Pipeline {
                 });
             }
         }
-        self.features = feats;
         self.finish_results(out)
     }
 
@@ -875,10 +847,9 @@ impl Pipeline {
     /// query or train index are ignored rather than panicking.
     pub fn process_end(&mut self, records: &[MatchRecord]) -> Vec<PipelineResult> {
         let Some(p) = self.pending.take() else { return Vec::new() };
-        let PendingFrame { t, feats, attempts, tracked_out, tracked_count } = p;
         let mut per_marker: Vec<Vec<Match>> =
             (0..self.markers.len()).map(|_| Vec::new()).collect();
-        let n_queries = feats.positions.len();
+        let n_queries = p.feats.positions.len();
         for r in records {
             let Some(marker) = self.markers.get(r.marker as usize) else { continue };
             if r.query as usize >= n_queries || r.train as usize >= marker.descriptors.len() {
@@ -890,19 +861,19 @@ impl Pipeline {
                 distance: r.distance,
             });
         }
-        let mut out = tracked_out;
-        let mut tracked_now = tracked_count;
-        for &i in &attempts {
+        let mut out = p.tracked_out;
+        let mut tracked_now = p.tracked_count;
+        for &i in &p.attempts {
             if self.schedule.max_tracked > 0 && tracked_now >= self.schedule.max_tracked {
                 break;
             }
             if let Some(d) = detect_marker_from_candidates(
                 &self.markers[i],
-                &feats,
+                &p.feats,
                 &per_marker[i],
                 &self.detector_config,
             ) {
-                self.states[i] = Some(TrackState::new(d.homography, t));
+                self.states[i] = Some(TrackState::new(d.homography, p.t));
                 self.lost_age[i] = 0;
                 tracked_now += 1;
                 out[i] = Some(PipelineResult {
@@ -914,7 +885,6 @@ impl Pipeline {
                 });
             }
         }
-        self.features = feats;
         self.finish_results(out)
     }
 

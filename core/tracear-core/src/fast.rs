@@ -32,29 +32,9 @@ fn has_arc9(mask: u16) -> bool {
 }
 
 pub fn detect(img: &GrayImage, threshold: u8, border: usize) -> Vec<FastCorner> {
-    let mut scores = Vec::new();
-    let mut candidates = Vec::new();
-    let mut out = Vec::new();
-    detect_into(img, threshold, border, &mut scores, &mut candidates, &mut out);
-    out
-}
-
-/// FAST into reusable buffers. `scores` is a full-image u16 map (exact
-/// integer scores), `candidates` the raw corner indices, `out` the NMS result.
-pub fn detect_into(
-    img: &GrayImage,
-    threshold: u8,
-    border: usize,
-    scores: &mut Vec<u16>,
-    candidates: &mut Vec<u32>,
-    out: &mut Vec<FastCorner>,
-) {
-    out.clear();
-    candidates.clear();
     let b = border.max(3);
     if img.w <= 2 * b || img.h <= 2 * b {
-        scores.clear();
-        return;
+        return Vec::new();
     }
     let t = threshold as i32;
     let w = img.w;
@@ -68,8 +48,8 @@ pub fn detect_into(
         }
         o
     };
-    scores.clear();
-    scores.resize(w * img.h, 0);
+    let mut scores = vec![0f32; w * img.h];
+    let mut candidates: Vec<u32> = Vec::new();
 
     for y in b..img.h - b {
         let row = y * w;
@@ -99,16 +79,14 @@ pub fn detect_into(
 
             let mut bright: u16 = 0;
             let mut dark: u16 = 0;
-            let mut sb = 0i32;
-            let mut sd = 0i32;
+            let mut vals = [0i32; 16];
             for i in 0..16 {
                 let v = at(i);
+                vals[i] = v;
                 if v >= p + t {
                     bright |= 1 << i;
-                    sb += v - p - t;
                 } else if v <= p - t {
                     dark |= 1 << i;
-                    sd += p - t - v;
                 }
             }
             let is_b = bright.count_ones() >= 9 && has_arc9(bright);
@@ -116,16 +94,26 @@ pub fn detect_into(
             if !is_b && !is_d {
                 continue;
             }
+            let mut sb = 0i32;
+            let mut sd = 0i32;
+            for i in 0..16 {
+                if bright & (1 << i) != 0 {
+                    sb += vals[i] - p - t;
+                }
+                if dark & (1 << i) != 0 {
+                    sd += p - t - vals[i];
+                }
+            }
             let s = if is_b && is_d { sb.max(sd) } else if is_b { sb } else { sd };
-            // +1 so a valid corner is always > 0 (non-candidates stay 0).
-            scores[idx] = (s + 1) as u16;
+            scores[idx] = s as f32 + 1.0; // +1 so a valid corner is always > 0
             candidates.push(idx as u32);
         }
     }
 
     // NMS only over actual corners (a few thousand) instead of re-scanning
     // the whole score image. Same predicate, same tie-breaks.
-    for &ci in candidates.iter() {
+    let mut out = Vec::new();
+    for &ci in &candidates {
         let idx = ci as usize;
         let s = scores[idx];
         let x = idx % w;
@@ -145,9 +133,10 @@ pub fn detect_into(
             }
         }
         if is_max {
-            out.push(FastCorner { x: x as u16, y: y as u16, score: s as f32 });
+            out.push(FastCorner { x: x as u16, y: y as u16, score: s });
         }
     }
+    out
 }
 
 #[cfg(test)]

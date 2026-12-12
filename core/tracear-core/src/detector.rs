@@ -7,9 +7,9 @@
 //! difference between O(markers) and O(1) feature extractions per frame.
 
 use crate::brief::Descriptor;
-use crate::features::{extract_features_into, FeatureScratch};
+use crate::features::extract_features;
 use crate::homography::{self, quad_sane};
-use crate::image::{build_pyramid_into, GrayImage};
+use crate::image::{build_pyramid, GrayImage};
 use crate::marker::CompiledMarker;
 use crate::matcher;
 use nalgebra::Matrix3;
@@ -63,65 +63,24 @@ pub struct Detection {
 
 /// Marker-independent per-frame detection data: keypoints and descriptors from
 /// every pyramid level, positions already converted to frame level-0 px.
-#[derive(Default)]
 pub struct FrameFeatures {
     pub positions: Vec<(f64, f64)>,
     pub descriptors: Vec<Descriptor>,
-    /// Reused f32 staging for the per-level extraction; not part of the
-    /// public result contract.
-    pub(crate) positions_tmp: Vec<(f32, f32)>,
-}
-
-impl FrameFeatures {
-    pub fn clear(&mut self) {
-        self.positions.clear();
-        self.descriptors.clear();
-        self.positions_tmp.clear();
-    }
-}
-
-/// Extract into reusable feature/scratch buffers. Positions are scaled to
-/// frame level-0 px; descriptors are appended in the same per-level order as
-/// the original allocating implementation.
-pub fn extract_frame_features_into(
-    frame: &GrayImage,
-    cfg: &DetectorConfig,
-    feats: &mut FrameFeatures,
-    scratch: &mut FeatureScratch,
-) {
-    feats.clear();
-    build_pyramid_into(
-        frame,
-        cfg.pyramid_min_side,
-        cfg.pyramid_max_levels,
-        &mut scratch.levels,
-    );
-    let FeatureScratch { level, levels } = scratch;
-    for (li, level_img) in levels.iter().enumerate() {
-        let s = (1usize << li) as f32;
-        extract_features_into(
-            level_img,
-            cfg.fast_threshold,
-            cfg.max_features_per_level,
-            s,
-            level,
-            // Temporary f32 positions are converted below; keeping the
-            // conversion out of the hot per-keypoint loop is not worth an
-            // extra scratch vector.
-            &mut feats.positions_tmp,
-            &mut feats.descriptors,
-        );
-    }
-    // The loop above filled `positions_tmp`; convert once.
-    feats.positions.clear();
-    feats.positions.extend(feats.positions_tmp.iter().map(|&(x, y)| (x as f64, y as f64)));
 }
 
 pub fn extract_frame_features(frame: &GrayImage, cfg: &DetectorConfig) -> FrameFeatures {
-    let mut feats = FrameFeatures::default();
-    let mut scratch = FeatureScratch::default();
-    extract_frame_features_into(frame, cfg, &mut feats, &mut scratch);
-    feats
+    let pyr = build_pyramid(frame, cfg.pyramid_min_side, cfg.pyramid_max_levels);
+    let mut positions: Vec<(f64, f64)> = Vec::new();
+    let mut descriptors = Vec::new();
+    for (li, level) in pyr.levels.iter().enumerate() {
+        let s = (1usize << li) as f64;
+        let (pos, desc) = extract_features(level, cfg.fast_threshold, cfg.max_features_per_level);
+        for (i, &(x, y)) in pos.iter().enumerate() {
+            positions.push((x as f64 * s, y as f64 * s));
+            descriptors.push(desc[i]);
+        }
+    }
+    FrameFeatures { positions, descriptors }
 }
 
 /// Match one marker against pre-extracted frame features.

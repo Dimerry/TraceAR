@@ -22,16 +22,14 @@ const PATTERN_SIGMA: f64 = 6.0;
 const PATTERN_CLAMP: f64 = 13.0;
 
 struct Pattern {
-    /// Pre-converted to f32: the values are small integers, so this is exact
-    /// and removes four casts per descriptor bit in the hot loop.
-    pts: [(f32, f32, f32, f32); DESC_BITS],
+    pts: [(i8, i8, i8, i8); DESC_BITS],
 }
 
 fn pattern() -> &'static Pattern {
     static P: OnceLock<Pattern> = OnceLock::new();
     P.get_or_init(|| {
         let mut rng = XorShift64::new(0x7472_6163_6561_7231); // "tracear1"
-        let mut pts = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); DESC_BITS];
+        let mut pts = [(0i8, 0i8, 0i8, 0i8); DESC_BITS];
         let mut i = 0;
         while i < DESC_BITS {
             let (a, b) = rng.next_gaussian_pair();
@@ -43,7 +41,7 @@ fn pattern() -> &'static Pattern {
             if px == qx && py == qy {
                 continue;
             }
-            pts[i] = (px as f32, py as f32, qx as f32, qy as f32);
+            pts[i] = (px, py, qx, qy);
             i += 1;
         }
         Pattern { pts }
@@ -54,32 +52,26 @@ fn pattern() -> &'static Pattern {
 pub fn compute(img: &GrayImage, cx: f32, cy: f32, angle: f32) -> Descriptor {
     let (sin, cos) = angle.sin_cos();
     let p = pattern();
+    let mut desc = [0u64; 4];
     debug_assert!(cx >= FEATURE_BORDER as f32 && cy >= FEATURE_BORDER as f32);
     debug_assert!(cx < (img.w - FEATURE_BORDER) as f32 && cy < (img.h - FEATURE_BORDER) as f32);
     let w = img.w;
     let data: &[u8] = &img.data;
-    let mut desc = [0u64; 4];
-    for (word, out) in desc.iter_mut().enumerate() {
-        let mut bits = 0u64;
-        let base = word * 64;
-        for bit in 0..64 {
-            let (px, py, qx, qy) = p.pts[base + bit];
-            let ax = (cx + cos * px - sin * py).round() as usize;
-            let ay = (cy + sin * px + cos * py).round() as usize;
-            let bx = (cx + cos * qx - sin * qy).round() as usize;
-            let by = (cy + sin * qx + cos * qy).round() as usize;
-            // SAFETY: pattern points have |coord| <= 13, so rotated+rounded
-            // sample positions stay within 19 px of (cx, cy); the caller-
-            // guaranteed FEATURE_BORDER (20 px, debug-asserted above) keeps
-            // every ay*w+ax inside the buffer.
-            let (a, b) = unsafe {
-                (*data.get_unchecked(ay * w + ax), *data.get_unchecked(by * w + bx))
-            };
-            // Branchless: BRIEF comparisons are ~50/50, so a branch here is
-            // essentially a random misprediction per bit.
-            bits |= ((a < b) as u64) << bit;
+    for (i, &(px, py, qx, qy)) in p.pts.iter().enumerate() {
+        let (px, py) = (px as f32, py as f32);
+        let (qx, qy) = (qx as f32, qy as f32);
+        let ax = (cx + cos * px - sin * py).round() as usize;
+        let ay = (cy + sin * px + cos * py).round() as usize;
+        let bx = (cx + cos * qx - sin * qy).round() as usize;
+        let by = (cy + sin * qx + cos * qy).round() as usize;
+        // SAFETY: pattern points have |coord| <= 13, so rotated+rounded
+        // sample positions stay within 19 px of (cx, cy); the caller-
+        // guaranteed FEATURE_BORDER (20 px, debug-asserted above) keeps
+        // every ay*w+ax inside the buffer.
+        let (a, b) = unsafe { (*data.get_unchecked(ay * w + ax), *data.get_unchecked(by * w + bx)) };
+        if a < b {
+            desc[i >> 6] |= 1u64 << (i & 63);
         }
-        *out = bits;
     }
     desc
 }
