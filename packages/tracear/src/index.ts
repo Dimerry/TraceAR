@@ -17,10 +17,11 @@ import type {
   WorkerModeMessage,
   DetectionProcessedMessage,
   DetectionFallbackMessage,
+  RoiRect,
 } from "./worker";
 import type { TracearErrorCode } from "./worker";
 
-export type { TracearErrorCode } from "./worker";
+export type { TracearErrorCode, RoiRect } from "./worker";
 
 /** Error from the SDK or its worker, with a stable machine-readable code. */
 export class TracearError extends Error {
@@ -39,6 +40,19 @@ export type Homography = Float64Array;
  *  poseValid, qx,qy,qz,qw, tx,ty,tz, vx,vy,vz, wx,wy,wz,
  *  posLagS, rotLagS, rqx,rqy,rqz,rqw, rtx,rty,rtz, focalRatio] */
 const RESULT_STRIDE = 37;
+
+function validRoi(roi: RoiRect): boolean {
+  const vals = [roi.x, roi.y, roi.width, roi.height];
+  return (
+    vals.every((v) => Number.isFinite(v)) &&
+    roi.x >= 0 &&
+    roi.y >= 0 &&
+    roi.width > 0 &&
+    roi.height > 0 &&
+    roi.x + roi.width <= 1.0001 &&
+    roi.y + roi.height <= 1.0001
+  );
+}
 
 export interface TracearConfig {
   /** Element the managed <video> is appended to; position it yourself (e.g. relative). */
@@ -82,6 +96,11 @@ export interface TracearConfig {
   /** Long-side cap for the detection worker's frames (default 320). Lower is
    * faster but reduces the inlier count on small/far targets. */
   detectionProcessSize?: number;
+  /** Optional normalized ROI for digital zoom (single-worker mode). Use it
+   * for small/far targets: e.g. `{x:0.25,y:0.25,width:0.5,height:0.5}` zooms
+   * the center to the full process size. Homographies/poses stay in
+   * full-frame coordinates. */
+  roi?: RoiRect;
 }
 
 /**
@@ -204,11 +223,13 @@ export class Tracear {
   private focalLockedValue = false;
   private gpuBackend = false;
   private workerModeValue: "single" | "dual" = "single";
+  private roiValue: RoiRect | null = null;
   private lastProcessW = 0;
   private lastProcessH = 0;
 
   private constructor(config: TracearConfig, worker: Worker, markerSizes: [number, number][]) {
     this.config = { maxProcessSize: 640, lostAfterMisses: 8, ...config };
+    this.roiValue = config.roi ?? null;
     if (config.initialFocalRatio !== undefined && Number.isFinite(config.initialFocalRatio) && config.initialFocalRatio > 0) {
       this.focalRatioValue = config.initialFocalRatio;
       this.focalLockedValue = true;
@@ -274,6 +295,11 @@ export class Tracear {
 
   static async create(config: TracearConfig): Promise<Tracear> {
     if (!config.targets.length) throw new Error("tracear: at least one target is required");
+    if (config.roi && !validRoi(config.roi)) {
+      throw new RangeError(
+        "tracear: roi must be finite, positive and inside the normalized frame (0..1)",
+      );
+    }
     const markers: ArrayBuffer[] = [];
     for (const t of config.targets) {
       if (typeof t === "string") {
@@ -308,6 +334,7 @@ export class Tracear {
         maxTracked: config.maxTracked ?? 0,
         preferGpu: config.preferGpu ?? true,
         dualWorker: config.dualWorker ?? false,
+        ...(config.roi ? { roi: config.roi } : {}),
         ...(config.detectionProcessSize !== undefined
           ? { detectionProcessSize: config.detectionProcessSize }
           : {}),
@@ -486,6 +513,28 @@ export class Tracear {
    * otherwise "single" (including fallback after a detection-worker error). */
   get workerMode(): "single" | "dual" {
     return this.workerModeValue;
+  }
+
+  /** Current normalized ROI, or null when digital zoom is off. */
+  get roi(): RoiRect | null {
+    return this.roiValue;
+  }
+
+  /** Enable/clear ROI digital zoom at runtime. Coordinates are normalized to
+   * the full processed frame. ROI uses the single-worker wasm path. */
+  setRoi(roi: RoiRect | null): void {
+    if (roi && !validRoi(roi)) {
+      throw new RangeError(
+        "tracear: ROI must be finite, positive and inside the normalized frame (0..1)",
+      );
+    }
+    this.roiValue = roi;
+    this.worker.postMessage({ type: "setRoi", roi });
+  }
+
+  /** Disable ROI digital zoom. */
+  clearRoi(): void {
+    this.setRoi(null);
   }
 
   /**

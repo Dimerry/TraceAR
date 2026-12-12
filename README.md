@@ -173,6 +173,30 @@ tracker.on("frameProcessed", ({ ms }) => { /* 每帧 worker 耗时，含未命�
 - 无 WebGPU（旧 Android / iOS < 26）或 shader 失败时自动回退 wasm，并且**同一帧不会丢失**；`detectImage()` 一次性检测仍走 wasm。
 - 实测（Honor WIN / Adreno / Chrome 158）：WGSL 与 CPU 参考实现逐位一致；匹配阶段在高比较量下快 20–50×（50 个 512px 目标约 9750 万次比较，GPU 47 ms）；整帧检测端到端提升约 1.4–1.7×（取多次交错运行的最小值），跟踪路径无收益。
 
+### ROI 数字变焦（小目标 / 远距离）
+
+小目标的主要瓶颈是处理帧里的目标像素太少。ROI 会把指定区域从摄像头原图裁出并放大到处理帧长边，让检测和跟踪都拿到更多像素：
+
+```ts
+const tracker = await Tracear.create({
+  container,
+  targets: ["/markers/poster.tracear"],
+  roi: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 }, // 归一化到完整处理帧
+});
+
+// 运行时调整 / 关闭
+tracker.setRoi({ x: 1 / 3, y: 1 / 3, width: 1 / 3, height: 1 / 3 });
+tracker.clearRoi();
+```
+
+- ROI 坐标归一化到**完整处理帧**（0..1），不是摄像头原始分辨率。
+- 跟踪/检测在放大后的 ROI 上进行，但返回的 `homography`、`pose`、`focalRatio`、`intrinsics()` 仍然是**全帧坐标**。
+- ROI 模式使用单 worker wasm 路径；会自动关闭 WebGPU matcher 和可选的检测 worker。
+- 经验：处理帧里目标至少 **120 px** 才比较稳，**160 px** 更稳。目标 40 px 时建议 3–4× ROI；80 px 时 2× ROI 即可。
+- ROI 是固定区域；目标移出 ROI 后会丢失。可以把 ROI 设得比目标大 2–4 倍，或根据业务更新 `setRoi()`。
+
+K20 Pro 实测（320px marker、640×480 处理帧）：40 px 目标整帧 **0/12** 检出，2× ROI **12/12**；80 px 目标整帧能短暂捕获但跟踪 0 帧，2× ROI（160 px）稳定跟踪 **27/27**。
+
 ## 构建与测试
 
 Rust 内核（host 测试）：

@@ -6,6 +6,7 @@ use tracear_core::image::GrayImage;
 use nalgebra::Matrix3;
 use tracear_core::marker::{compile_marker, CompileConfig, CompiledMarker};
 use tracear_core::pipeline::{DetectionRecord, MarkerStatus, MatchRecord, Pipeline};
+use tracear_core::roi::Roi;
 use tracear_core::session::{Session, SessionConfig, SessionResult};
 use wasm_bindgen::prelude::*;
 
@@ -104,6 +105,85 @@ fn encode_results(results: &[SessionResult], focal_ratio: f64, out: &mut Vec<f64
     }
 }
 
+/// Crop a rectangle from a Y plane (stride-aware) and area-downscale it.
+fn gray_from_y_plane_roi(
+    y: &[u8],
+    stride: usize,
+    src_w: usize,
+    src_h: usize,
+    roi: &Roi,
+    out_w: usize,
+    out_h: usize,
+) -> Result<GrayImage, String> {
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return Err("roi y-plane: zero dimension".into());
+    }
+    if stride < src_w || y.len() < stride * (src_h - 1) + src_w {
+        return Err("y-plane buffer/stride does not match dimensions".into());
+    }
+    let x0 = (roi.x * src_w as f64).floor().clamp(0.0, (src_w - 1) as f64) as usize;
+    let y0 = (roi.y * src_h as f64).floor().clamp(0.0, (src_h - 1) as f64) as usize;
+    let x1 = ((roi.x + roi.width) * src_w as f64)
+        .ceil()
+        .clamp((x0 + 1) as f64, src_w as f64) as usize;
+    let y1 = ((roi.y + roi.height) * src_h as f64)
+        .ceil()
+        .clamp((y0 + 1) as f64, src_h as f64) as usize;
+    let (rw, rh) = (x1 - x0, y1 - y0);
+    let mut data = Vec::with_capacity(rw * rh);
+    for row in 0..rh {
+        let start = (y0 + row) * stride + x0;
+        data.extend_from_slice(&y[start..start + rw]);
+    }
+    let gray = GrayImage::from_vec(rw, rh, data);
+    Ok(if gray.w == out_w && gray.h == out_h {
+        gray
+    } else {
+        gray.resize_area(out_w, out_h)
+    })
+}
+
+/// Crop a normalized ROI from an RGBA frame and area-downscale it.
+fn rgba_to_gray_roi(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    roi: &Roi,
+    out_w: usize,
+    out_h: usize,
+) -> Result<GrayImage, String> {
+    if rgba.len() != width * height * 4 {
+        return Err("rgba buffer size does not match width*height*4".into());
+    }
+    if width == 0 || height == 0 || out_w == 0 || out_h == 0 {
+        return Err("roi rgba: zero dimension".into());
+    }
+    let x0 = (roi.x * width as f64).floor().clamp(0.0, (width - 1) as f64) as usize;
+    let y0 = (roi.y * height as f64).floor().clamp(0.0, (height - 1) as f64) as usize;
+    let x1 = ((roi.x + roi.width) * width as f64)
+        .ceil()
+        .clamp((x0 + 1) as f64, width as f64) as usize;
+    let y1 = ((roi.y + roi.height) * height as f64)
+        .ceil()
+        .clamp((y0 + 1) as f64, height as f64) as usize;
+    let (rw, rh) = (x1 - x0, y1 - y0);
+    let mut data = Vec::with_capacity(rw * rh);
+    for row in 0..rh {
+        let base = ((y0 + row) * width + x0) * 4;
+        for col in 0..rw {
+            let px = &rgba[base + col * 4..base + col * 4 + 4];
+            let g = (px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8;
+            data.push(g as u8);
+        }
+    }
+    let gray = GrayImage::from_vec(rw, rh, data);
+    Ok(if gray.w == out_w && gray.h == out_h {
+        gray
+    } else {
+        gray.resize_area(out_w, out_h)
+    })
+}
+
 /// Values per external detection: [marker, h00..h22, inliers, matches].
 pub const DETECTION_STRIDE: usize = 12;
 
@@ -123,6 +203,8 @@ fn encode_detections(records: &[DetectionRecord], out: &mut Vec<f64>) {
 #[wasm_bindgen]
 pub struct Engine {
     session: Session,
+    /// Optional normalized ROI for digital zoom.
+    roi: Option<Roi>,
 }
 
 impl Default for Engine {
@@ -135,7 +217,27 @@ impl Default for Engine {
 impl Engine {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Engine {
-        Engine { session: Session::new(SessionConfig::default()) }
+        Engine { session: Session::new(SessionConfig::default()), roi: None }
+    }
+
+    /// Enable ROI digital zoom. Coordinates are normalized to the full
+    /// process frame. Homographies/poses remain in full-frame coordinates.
+    pub fn set_roi(&mut self, x: f64, y: f64, width: f64, height: f64) -> Result<(), JsValue> {
+        let roi = Roi::sanitize(x, y, width, height)
+            .ok_or_else(|| JsValue::from_str("invalid ROI (needs finite, positive, at least 2% of frame)"))?;
+        self.roi = Some(roi);
+        Ok(())
+    }
+
+    pub fn clear_roi(&mut self) {
+        self.roi = None;
+    }
+
+    /// Current ROI as [x, y, width, height], or an empty array.
+    pub fn roi(&self) -> Vec<f64> {
+        self.roi
+            .map(|r| vec![r.x, r.y, r.width, r.height])
+            .unwrap_or_default()
     }
 
     /// Add a compiled `.tracear` marker with its physical width (meters, or
@@ -247,6 +349,118 @@ impl Engine {
             gray.resize_area(out_width as usize, out_height as usize)
         };
         let results = self.session.process(&gray, timestamp);
+        let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
+        encode_results(&results, self.session.focal_ratio(), &mut out);
+        Ok(out)
+    }
+
+    /// ROI digital-zoom frame from a VideoFrame Y plane. `out_width`/`out_height`
+    /// are the processed ROI size; the full-frame homographies are returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_roi_yplane(
+        &mut self,
+        y: &[u8],
+        stride: u32,
+        width: u32,
+        height: u32,
+        full_width: u32,
+        full_height: u32,
+        out_width: u32,
+        out_height: u32,
+        timestamp: f64,
+    ) -> Result<Vec<f64>, JsValue> {
+        let roi = self
+            .roi
+            .ok_or_else(|| JsValue::from_str("process_roi_yplane: ROI not set"))?;
+        let gray = gray_from_y_plane_roi(
+            y,
+            stride as usize,
+            width as usize,
+            height as usize,
+            &roi,
+            out_width as usize,
+            out_height as usize,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+        let results = self.session.process_roi(
+            &gray,
+            timestamp,
+            full_width as usize,
+            full_height as usize,
+            Some(roi),
+        );
+        let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
+        encode_results(&results, self.session.focal_ratio(), &mut out);
+        Ok(out)
+    }
+
+    /// ROI digital-zoom frame from RGBA (fallback path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_roi_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        full_width: u32,
+        full_height: u32,
+        out_width: u32,
+        out_height: u32,
+        timestamp: f64,
+    ) -> Result<Vec<f64>, JsValue> {
+        let roi = self
+            .roi
+            .ok_or_else(|| JsValue::from_str("process_roi_rgba: ROI not set"))?;
+        let gray = rgba_to_gray_roi(
+            rgba,
+            width as usize,
+            height as usize,
+            &roi,
+            out_width as usize,
+            out_height as usize,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+        let results = self.session.process_roi(
+            &gray,
+            timestamp,
+            full_width as usize,
+            full_height as usize,
+            Some(roi),
+        );
+        let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
+        encode_results(&results, self.session.focal_ratio(), &mut out);
+        Ok(out)
+    }
+
+    /// One-shot ROI detection on RGBA (detectImage path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn detect_roi_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        full_width: u32,
+        full_height: u32,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<Vec<f64>, JsValue> {
+        let roi = self
+            .roi
+            .ok_or_else(|| JsValue::from_str("detect_roi_rgba: ROI not set"))?;
+        let gray = rgba_to_gray_roi(
+            rgba,
+            width as usize,
+            height as usize,
+            &roi,
+            out_width as usize,
+            out_height as usize,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+        let results = self.session.detect_only_roi(
+            &gray,
+            full_width as usize,
+            full_height as usize,
+            Some(roi),
+        );
         let mut out = Vec::with_capacity(results.len() * RESULT_STRIDE);
         encode_results(&results, self.session.focal_ratio(), &mut out);
         Ok(out)

@@ -20,6 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core split APIs: `Pipeline::process_tracking`, `detect_frame`,
   `apply_detections`; wasm `Engine.process_tracking_*`,
   `last_detect_indices`, `apply_detections`, and a stateless `Detector`.
+- **ROI digital zoom for small/far targets.** `TracearConfig.roi` (or
+  `Tracear.setRoi()`/`clearRoi()`) takes a normalized rectangle of the full
+  process frame, crops it at camera resolution and scales it to the process
+  long side. Detection and tracking run on the zoomed crop, while
+  homographies, pose, focal estimation and `intrinsics()` stay in full-frame
+  coordinates. ROI uses the single-worker wasm path (it disables the WebGPU
+  matcher and the optional detector worker). On a Redmi K20 Pro, a 40 px
+  target went from **0/12 detections** full-frame to **12/12** with a 2× ROI;
+  an 80 px target could be acquired but not tracked full-frame, while a 2×
+  ROI (160 px processed) tracked **27/27** frames.
 
 ### Changed
 

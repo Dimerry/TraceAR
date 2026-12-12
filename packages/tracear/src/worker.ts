@@ -26,6 +26,23 @@ export interface InitMessage {
   dualWorker?: boolean;
   /** Long-side cap for the detection worker's frames (default 320). */
   detectionProcessSize?: number;
+  /** Optional normalized ROI for digital zoom (single-worker mode). */
+  roi?: RoiRect;
+}
+
+/** Normalized ROI in the full processed frame (0..1). */
+export interface RoiRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Enable/clear ROI digital zoom at runtime. */
+export interface SetRoiMessage {
+  type: "setRoi";
+  roi: RoiRect | null;
+  requestId?: number;
 }
 
 /** Lock the focal ratio (f / long side), or resume self-calibration with null. */
@@ -158,6 +175,7 @@ let engine: Engine | null = null;
 // onmessage is async; a control message can arrive while init() is pending.
 // Keep only the latest request — it reflects the caller's final intent.
 let pendingFocal: SetFocalRatioMessage | null = null;
+let roi: RoiRect | null = null;
 
 // ---------------------------------------------------------------------------
 // Detection worker (two-worker mode).
@@ -542,6 +560,51 @@ function rgbaFromBitmap(bitmap: ImageBitmap, w: number, h: number): Uint8Array {
   return new Uint8Array(ctx.getImageData(0, 0, w, h).data.buffer);
 }
 
+/** Processed ROI dimensions: scale the crop to the full process long side. */
+function roiOutDims(r: RoiRect, fullW: number, fullH: number): [number, number] {
+  const rw = Math.max(1, r.width * fullW);
+  const rh = Math.max(1, r.height * fullH);
+  const target = Math.max(fullW, fullH);
+  const scale = target / Math.max(rw, rh);
+  return [Math.max(2, Math.round(rw * scale)), Math.max(2, Math.round(rh * scale))];
+}
+
+/** Enable/clear ROI. ROI uses the single-worker wasm path (no GPU/detector). */
+function applyRoi(value: RoiRect | null) {
+  if (!engine) {
+    roi = value;
+    return;
+  }
+  try {
+    if (value) {
+      engine.set_roi(value.x, value.y, value.width, value.height);
+    } else {
+      engine.clear_roi();
+    }
+  } catch (e) {
+    post({ type: "error", message: e instanceof Error ? e.message : String(e) });
+    return;
+  }
+  roi = value;
+  if (value) {
+    if (detectionWorker) {
+      try {
+        detectionWorker.terminate();
+      } catch {
+        /* already gone */
+      }
+      detectionWorker = null;
+      dualActive = false;
+      post({ type: "workerMode", mode: "single" });
+    }
+    if (gpu) {
+      gpu = null;
+      destroyGpuBuffers();
+      post({ type: "gpuFallback", message: "ROI digital zoom uses the single-worker wasm path" });
+    }
+  }
+}
+
 function disableDetectionWorker(message?: string) {
   if (detectionWorker) {
     try {
@@ -616,7 +679,7 @@ function startDetectionWorker(markers: ArrayBuffer[], maxProcessSize: number) {
 }
 
 self.onmessage = async (
-  ev: MessageEvent<InitMessage | FrameMessage | SetFocalRatioMessage>,
+  ev: MessageEvent<InitMessage | FrameMessage | SetFocalRatioMessage | SetRoiMessage>,
 ) => {
   const msg = ev.data;
   let forwardFrame: VideoFrame | null = null;
@@ -652,7 +715,10 @@ self.onmessage = async (
       }
       // The detection worker owns detection; the tracking worker does not
       // need the GPU in dual mode (the detector can grow a GPU path later).
-      if (msg.preferGpu !== false && !msg.dualWorker) {
+      if (msg.roi) {
+        applyRoi(msg.roi);
+      }
+      if (msg.preferGpu !== false && !msg.dualWorker && !roi) {
         gpu = await initGpu();
       }
       const markerSizes: [number, number][] = [];
@@ -670,14 +736,14 @@ self.onmessage = async (
           markerSizes.push([size[0], size[1]]);
         }
       }
-      if (msg.dualWorker) {
+      if (msg.dualWorker && !roi) {
         startDetectionWorker(msg.markers, msg.detectionProcessSize ?? 320);
       }
       post({
         type: "ready",
         markerSizes,
         gpu: gpu !== null && gpu !== undefined,
-        dualWorker: msg.dualWorker === true,
+        dualWorker: msg.dualWorker === true && !roi,
       });
     } else if (msg.type === "setFocalRatio") {
       if (!engine) {
@@ -695,6 +761,8 @@ self.onmessage = async (
         locked: msg.ratio !== null,
         requestId: msg.requestId,
       });
+    } else if (msg.type === "setRoi") {
+      applyRoi(msg.roi);
     } else if (msg.type === "frame") {
       if (!engine) {
         msg.videoFrame?.close();
@@ -765,6 +833,19 @@ self.onmessage = async (
             detectionWorker.postMessage(detectMsg, [forwardFrame]);
             forwardFrame = null;
           }
+        } else if (roi) {
+          const [rw, rh] = roiOutDims(roi, msg.width, msg.height);
+          data = engine.process_roi_yplane(
+            y,
+            layout[0].stride,
+            rect.width,
+            rect.height,
+            msg.width,
+            msg.height,
+            rw,
+            rh,
+            msg.timestamp,
+          );
         } else if (gpu) {
           engine.process_begin_yplane(
             y,
@@ -820,7 +901,32 @@ self.onmessage = async (
             detectionWorker.postMessage(detectMsg, [copy.buffer]);
           }
         } else if (msg.requestId !== undefined) {
-          data = engine.detect_rgba(px, msg.width, msg.height);
+          if (roi) {
+            const [rw, rh] = roiOutDims(roi, msg.width, msg.height);
+            data = engine.detect_roi_rgba(
+              px,
+              msg.width,
+              msg.height,
+              msg.width,
+              msg.height,
+              rw,
+              rh,
+            );
+          } else {
+            data = engine.detect_rgba(px, msg.width, msg.height);
+          }
+        } else if (roi) {
+          const [rw, rh] = roiOutDims(roi, msg.width, msg.height);
+          data = engine.process_roi_rgba(
+            px,
+            msg.width,
+            msg.height,
+            msg.width,
+            msg.height,
+            rw,
+            rh,
+            msg.timestamp,
+          );
         } else if (gpu) {
           engine.process_begin_rgba(px, msg.width, msg.height, msg.timestamp);
           data = await finishFrame();
