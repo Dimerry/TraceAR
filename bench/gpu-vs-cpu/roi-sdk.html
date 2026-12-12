@@ -28,12 +28,13 @@ const fullCanvas=document.createElement("canvas");fullCanvas.width=640;fullCanva
 function drawFull(scene,dx=0,dy=0){const ctx=fullCanvas.getContext("2d");ctx.drawImage(scene,dx,dy,HR_W,HR_H,0,0,640,480);}
 function median(a){a.sort((x,y)=>x-y);return a[Math.floor(a.length/2)];}
 function quadError(h, expected){const src=[[0,0],[320,0],[320,320],[0,320]];let e=0;for(let i=0;i<4;i++){const [x,y]=src[i];const w=h[6]*x+h[7]*y+h[8];const px=(h[0]*x+h[1]*y+h[2])/w;const py=(h[3]*x+h[4]*y+h[5])/w;e+=Math.hypot(px-expected[i][0],py-expected[i][1]);}return e/4;}
-function expectedQuad(targetPx){const s=targetPx/320;const c=Math.cos(0.08),sn=Math.sin(0.08);const out=[];for(const [mx,my] of [[0,0],[320,0],[320,320],[0,320]]){const x=(mx-160)*s,y=(my-160)*s;out.push([320+x*c-y*sn,240+x*sn+y*c]);}return out;}
+function expectedQuad(targetPx){const s=(targetPx/3)/320;const c=Math.cos(0.08),sn=Math.sin(0.08);const out=[];for(const [mx,my] of [[0,0],[320,0],[320,320],[0,320]]){const x=(mx-160)*s,y=(my-160)*s;out.push([320+x*c-y*sn,240+x*sn+y*c]);}return out;}
 async function post(data){try{await fetch("/result",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({kind:"roi-sdk",ver:VER,ua:navigator.userAgent,t:new Date().toISOString(),...data})});}catch(e){}}
 const marker=makeMarkerCanvas(320);
 const {data:markerBytes}=await compileImage(marker);
 const container=document.createElement("div");document.body.appendChild(container);
-let currentStream=null;navigator.mediaDevices.getUserMedia=async()=>currentStream;
+let currentStream=null;
+navigator.mediaDevices.getUserMedia=async()=>currentStream;
 
 const scenes={small:makeScene(marker,120,11),mid:makeScene(marker,240,12)};
 const DETECT=[
