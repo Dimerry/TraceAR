@@ -1,6 +1,6 @@
 [package]
 name = "tracear-wasm"
-version = "0.4.3-photon.1"
+version = "0.4.4-photon.1"
 edition = "2021"
 license = "MIT"
 description = "wasm-bindgen bindings for the Tracear engine core"

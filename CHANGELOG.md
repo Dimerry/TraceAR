@@ -5,6 +5,44 @@ All notable changes to `@tracear/sdk` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4-photon.1] — 2026-12-12
+
+### Added
+
+- **Optional two-worker tracking/detection split.** `TracearConfig.dualWorker`
+  (default `false`) starts a nested stateless detector worker;
+  `detectionProcessSize` (default `320`) selects its long-side cap. The
+  tracking worker keeps all state and forwards only the newest frame, so
+  heavy detection no longer blocks tracking. New observability:
+  `Tracear.workerMode`, `detectionProcessed`, and `detectionFallback`.
+  If the detector fails to start or crashes, the tracking worker falls back
+  to the single-worker path automatically.
+- Core split APIs: `Pipeline::process_tracking`, `detect_frame`,
+  `apply_detections`; wasm `Engine.process_tracking_*`,
+  `last_detect_indices`, `apply_detections`, and a stateless `Detector`.
+
+### Changed
+
+- **Faster RANSAC and matcher.** Minimal four-point homographies use a fixed
+  8×8 normalized solve instead of a heap `DMatrix` + SVD, and the Hamming
+  matcher prunes with a two-word capped distance and early ratio-test
+  rejection. Detection outcomes are unchanged: the 80–240 px
+  normal/dim/dim+noisy sweep is identical to the baseline.
+- **Multi-target detection cost.** On a Redmi K20 Pro (Android 11, Chrome 151,
+  wasm), hidden full scans drop from **147.6 → 86.4 ms** (8 markers) and
+  **268.4 → 150.3 ms** (16 markers) median. With the dual worker the tracking
+  frame stays at **6.3 / 14.5 ms** median (detection runs in the background);
+  first acquisition becomes slower (roughly 0.18–0.31 s), which is the
+  expected trade-off.
+
+### Notes
+
+- A feature-extraction allocation/refactor pass (scratch reuse, u16 FAST,
+  branchless BRIEF, blur interior fast path) was implemented, measured, and
+  reverted: it improved native/desktop-wasm extraction by 19–24%, but showed
+  no measurable gain on the K20 Pro end-to-end, so it is not part of this
+  release.
+
 ## [0.4.3-photon.1] — 2026-12-11
 
 ### Fixed
@@ -203,6 +241,7 @@ Initial release.
 - ~95 KB gzipped including the WASM binary.
 
 [Unreleased]: https://github.com/CagKebabi/TraceAR/compare/v0.2.1...HEAD
+[0.4.4-photon.1]: https://github.com/Dimerry/TraceAR/releases/tag/v0.4.4-photon.1
 [0.2.1]: https://github.com/CagKebabi/TraceAR/releases/tag/v0.2.1
 [0.2.0]: https://github.com/CagKebabi/TraceAR/releases/tag/v0.2.0
 [0.1.2]: https://github.com/CagKebabi/TraceAR/releases/tag/v0.1.2

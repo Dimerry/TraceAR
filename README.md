@@ -2,7 +2,7 @@
 
 TraceAR 是一个面向移动端的**平面图像目标跟踪引擎**：把一张已知图片（海报、包装、卡片等）离线编译/服务器预编译成 `.tracear` 标记文件，运行时用摄像头识别它，并持续输出经过滤波的 6DoF 位姿，供 3D 内容挂载。
 
-核心是用 Rust 写的纯计算内核，编译到 WebAssembly 后由 TypeScript SDK 在 Web Worker 中驱动；检测阶段的描述子匹配可选地在 WebGPU compute shader 上运行（wasm 自动回退）。同一份内核也可编译为原生库供移动端使用。本仓库是 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR)（MIT）的维护分支，从上游 `0.2.1` 分出，只保留引擎内核与薄封装层。当前版本 `0.4.3-photon.1`。
+核心是用 Rust 写的纯计算内核，编译到 WebAssembly 后由 TypeScript SDK 在 Web Worker 中驱动；检测阶段的描述子匹配可选地在 WebGPU compute shader 上运行（wasm 自动回退）。同一份内核也可编译为原生库供移动端使用。本仓库是 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR)（MIT）的维护分支，从上游 `0.2.1` 分出，只保留引擎内核与薄封装层。当前版本 `0.4.4-photon.1`。
 
 > 上游自 2026-08 起未再更新，本分支是持续维护的一条线。所有本地改动都在源码中带 `[Photon patch: ...]` 注释，并记入 [CHANGELOG.md](./CHANGELOG.md)。
 
