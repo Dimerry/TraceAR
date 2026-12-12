@@ -31,6 +31,27 @@ writeFileSync(
   readFileSync(workerPath, "utf8").replaceAll("./detect-worker.ts", "./detect-worker.js"),
 );
 
+// tsc with moduleResolution=bundler keeps extensionless relative imports.
+// Bundlers resolve them, but browsers loading the SDK as raw ES modules do
+// not, so every relative JS specifier must carry its .js extension.
+const addJsExtensions = (dir) => {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    if (statSync(p).isDirectory()) {
+      addJsExtensions(p);
+      continue;
+    }
+    if (!name.endsWith(".js")) continue;
+    const src = readFileSync(p, "utf8");
+    const out = src.replace(
+      /((?:from|import)\s*\(?\s*["'])(\.{1,2}\/[^"']+)(["'])/g,
+      (m, pre, spec, post) => (/\.[a-z0-9]+$/i.test(spec) ? m : `${pre}${spec}.js${post}`),
+    );
+    if (out !== src) writeFileSync(p, out);
+  }
+};
+addJsExtensions(join(pkg, "dist"));
+
 let total = 0;
 const walk = (dir, rel = "") => {
   for (const name of readdirSync(dir)) {
