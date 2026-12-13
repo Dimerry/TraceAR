@@ -2,7 +2,7 @@
 
 TraceAR 是一个面向移动端的**平面图像目标跟踪引擎**：把一张已知图片（海报、包装、卡片等）离线编译/服务器预编译成 `.tracear` 标记文件，运行时用摄像头识别它，并持续输出经过滤波的 6DoF 位姿，供 3D 内容挂载。
 
-核心是用 Rust 写的纯计算内核，编译到 WebAssembly 后由 TypeScript SDK 在 Web Worker 中驱动；检测阶段的描述子匹配可选地在 WebGPU compute shader 上运行（wasm 自动回退）。同一份内核也可编译为原生库供移动端使用。本仓库是 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR)（MIT）的维护分支，从上游 `0.2.1` 分出，只保留引擎内核与薄封装层。当前版本 `0.4.4-photon.1`。
+核心是用 Rust 写的纯计算内核，编译到 WebAssembly 后由 TypeScript SDK 在 Web Worker 中驱动；检测阶段的描述子匹配可选地在 WebGPU compute shader 上运行（wasm 自动回退）。同一份内核也可编译为原生库供移动端使用。本仓库是 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR)（MIT）的维护分支，从上游 `0.2.1` 分出，只保留引擎内核与薄封装层。当前版本 `0.4.5-photon.1`。
 
 > 上游自 2026-08 起未再更新，本分支是持续维护的一条线。所有本地改动都在源码中带 `[Photon patch: ...]` 注释，并记入 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -193,9 +193,46 @@ tracker.clearRoi();
 - 跟踪/检测在放大后的 ROI 上进行，但返回的 `homography`、`pose`、`focalRatio`、`intrinsics()` 仍然是**全帧坐标**。
 - ROI 模式使用单 worker wasm 路径；会自动关闭 WebGPU matcher 和可选的检测 worker。
 - 经验：处理帧里目标至少 **120 px** 才比较稳，**160 px** 更稳。目标 40 px 时建议 3–4× ROI；80 px 时 2× ROI 即可。
-- ROI 是固定区域；目标移出 ROI 后会丢失。可以把 ROI 设得比目标大 2–4 倍，或根据业务更新 `setRoi()`。
+- 固定 ROI 适合目标基本不动、或由业务自己按需调用 `setRoi()` 的场景。目标会移动时用下面的自动跟随。
 
 K20 Pro 实测（320px marker、640×480 处理帧）：40 px 目标整帧 **0/12** 检出，2× ROI **12/12**；80 px 目标整帧能短暂捕获但跟踪 0 帧，2× ROI（160 px）稳定跟踪 **27/27**。
+
+### ROI 自动跟随（移动目标）
+
+固定 ROI 在目标移动或手持平移时会很快丢失。`roiFollow` 让 ROI 每帧根据目标在**全帧**里的投影四边形重新计算（四周留出 `roiPadding` 边距），检测和跟踪始终在跟随目标的高倍率裁切上进行：
+
+```ts
+const tracker = await Tracear.create({
+  container,
+  targets: ["/markers/poster.tracear"],
+  roiFollow: true,                                   // 开启自动跟随
+  roi: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 }, // 可选：初始 ROI（省略则从全帧开始）
+  roiPadding: 0.75,                                  // 四周留白 = 目标尺寸 × 0.75（默认）
+  roiFollowIndex: 0,                                 // 可选：只跟随某个目标；默认跟随质量最高的目标
+});
+
+tracker.roiFollowing;          // true
+tracker.roi;                   // 当前实际使用的 ROI（每帧更新）
+tracker.setRoiFollow(false);   // 停止跟随，保留当前 ROI
+tracker.setRoi({ x: 0, y: 0, width: 1, height: 1 }); // 手动 ROI 会自动关闭跟随
+```
+
+- 跟随在 SDK 主线程每帧计算，ROI 作用于**下一帧**；30 fps 下就是约 33 ms 的延迟，目标快速移动时建议把 `roiPadding` 调到 **1.0–1.5**。
+- 目标丢失后 ROI 每帧放大 **1.35×**（约 5–6 帧回到全帧）以重新捕获，捕获后再收紧回目标。
+- 重新捕获的上限由“目标在更大裁切里是否还检测得到”决定：40 px 目标退到全帧基本检测不到，所以它丢失后需要重新进入附近区域，或业务用 `setRoi()` 重新指过去；80 px 以上目标全帧仍可捕获。
+- 跟随使用单 worker wasm 路径，和固定 ROI 一样会关闭 WebGPU matcher 与检测 worker。
+
+Headless Chromium SDK 基准（`bench/gpu-vs-cpu/roi-sdk.html`，640×480，合成场景，目标 ±220 px 扫动，30 fps）：
+
+| 配置 | 找到帧 | 找到且跟踪 | 远端（|dx|>170 px）跟踪 |
+|---|---:|---:|---:|
+| 40 px 固定 4× ROI | 7.6% | 0.8% | 0% |
+| 40 px 自动跟随 | 98.1% | 81.0% | 83.3% |
+| 80 px 固定 2× ROI | 57.1% | 31.9% | 0% |
+| 80 px 自动跟随 | 100% | 84.5% | 91.5% |
+
+160 px 目标被完全遮挡 500 ms：ROI 自动放大到全帧，遮挡解除后 **60 ms** 重新捕获并恢复跟踪。
+
 
 ## 构建与测试
 

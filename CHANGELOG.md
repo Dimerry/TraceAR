@@ -5,6 +5,38 @@ All notable changes to `@tracear/sdk` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5-photon.1] — 2026-12-13
+
+### Added
+
+- **ROI auto-follow.** `TracearConfig.roiFollow`, `roiPadding`,
+  `roiFollowIndex`, `Tracear.setRoiFollow()` and `Tracear.roiFollowing`.
+  After every found frame the ROI is recomputed around the marker's
+  full-frame projected quad (plus `roiPadding` on every side), so the digital
+  zoom follows the target instead of staying at a fixed rectangle. While the
+  target is lost the ROI zooms out 1.35× per frame (≈5 frames back to the
+  full frame) to re-acquire it, then tightens again. A manual `setRoi()`
+  disables follow; `setRoiFollow(true)` re-enables it (the current ROI is the
+  seed). Homographies, pose, focal estimation and `intrinsics()` keep their
+  full-frame meaning.
+- Headless-SDK bench (`bench/gpu-vs-cpu/roi-sdk.html`, 640×480 synthetic
+  scene, target sweeping ±220 px, 40 px / 80 px markers, 30 fps): a fixed
+  ROI found the target in 7.6% / 57.1% of frames and tracked it in 0% of
+  frames at the sweep extremes; auto-follow found it in 98.1% / 100% and
+  tracked 83.3% / 91.5% of far frames. A 500 ms occlusion with a 160 px
+  marker was re-acquired 60 ms after the cover was removed (ROI had widened
+  to the full frame).
+
+### Notes
+
+- Follow runs on the SDK side, one frame of latency: the ROI computed from
+  frame N crops frame N+1. Increase `roiPadding` (e.g. 1.0–1.5) for fast
+  motion.
+- Re-acquisition while zoomed out is bounded by detectability at the wider
+  crop: a 40 px target that jumps far away is still too small at the full
+  frame, so it must re-enter the neighbourhood (or be re-seeded with
+  `setRoi()`).
+
 ## [0.4.4-photon.1] — 2026-12-12
 
 ### Added
@@ -251,6 +283,7 @@ Initial release.
 - ~95 KB gzipped including the WASM binary.
 
 [Unreleased]: https://github.com/CagKebabi/TraceAR/compare/v0.2.1...HEAD
+[0.4.5-photon.1]: https://github.com/Dimerry/TraceAR/releases/tag/v0.4.5-photon.1
 [0.4.4-photon.1]: https://github.com/Dimerry/TraceAR/releases/tag/v0.4.4-photon.1
 [0.2.1]: https://github.com/CagKebabi/TraceAR/releases/tag/v0.2.1
 [0.2.0]: https://github.com/CagKebabi/TraceAR/releases/tag/v0.2.0

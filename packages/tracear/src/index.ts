@@ -54,6 +54,91 @@ function validRoi(roi: RoiRect): boolean {
   );
 }
 
+/** Full-frame ROI used to seed follow mode (an identity zoom). */
+const FULL_FRAME_ROI: RoiRect = Object.freeze({ x: 0, y: 0, width: 1, height: 1 });
+/** Smallest followed ROI, as a fraction of each frame axis (≈25× max zoom). */
+const ROI_MIN_SIDE = 0.04;
+/** Zoom-out step per lost frame while following (≈5 frames to full frame). */
+const ROI_GROW_ON_LOST = 1.35;
+const DEFAULT_ROI_PADDING = 0.75;
+const ROI_EPS = 1e-3;
+
+/** ROI that encloses a marker's projected quad plus padding, in normalized
+ * full-frame coordinates. Returns null when the projection is unusable. */
+function roiAroundQuad(
+  h: Homography,
+  markerWidth: number,
+  markerHeight: number,
+  frameWidth: number,
+  frameHeight: number,
+  padding: number,
+): RoiRect | null {
+  if (!(frameWidth > 0 && frameHeight > 0 && markerWidth > 0 && markerHeight > 0)) return null;
+  const corners: [number, number][] = [
+    [0, 0],
+    [markerWidth, 0],
+    [markerWidth, markerHeight],
+    [0, markerHeight],
+  ];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [mx, my] of corners) {
+    const w = h[6] * mx + h[7] * my + h[8];
+    if (!(Math.abs(w) > 1e-9)) return null;
+    const px = (h[0] * mx + h[1] * my + h[2]) / w;
+    const py = (h[3] * mx + h[4] * my + h[5]) / w;
+    if (!(Number.isFinite(px) && Number.isFinite(py))) return null;
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+  }
+  const cx = (minX + maxX) * 0.5 / frameWidth;
+  const cy = (minY + maxY) * 0.5 / frameHeight;
+  const pad = padding * Math.max(maxX - minX, maxY - minY);
+  const width = Math.max(
+    ROI_MIN_SIDE,
+    Math.min(1, (maxX - minX + 2 * pad) / frameWidth),
+  );
+  const height = Math.max(
+    ROI_MIN_SIDE,
+    Math.min(1, (maxY - minY + 2 * pad) / frameHeight),
+  );
+  return {
+    x: Math.min(1 - width, Math.max(0, cx - width * 0.5)),
+    y: Math.min(1 - height, Math.max(0, cy - height * 0.5)),
+    width,
+    height,
+  };
+}
+
+/** Scale an ROI about its center (clamped to the frame). */
+function growRoi(roi: RoiRect, factor: number): RoiRect {
+  const cx = roi.x + roi.width * 0.5;
+  const cy = roi.y + roi.height * 0.5;
+  const width = Math.min(1, roi.width * factor);
+  const height = Math.min(1, roi.height * factor);
+  return {
+    x: Math.min(1 - width, Math.max(0, cx - width * 0.5)),
+    y: Math.min(1 - height, Math.max(0, cy - height * 0.5)),
+    width,
+    height,
+  };
+}
+
+function roiEqual(a: RoiRect | null, b: RoiRect | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    Math.abs(a.x - b.x) < ROI_EPS &&
+    Math.abs(a.y - b.y) < ROI_EPS &&
+    Math.abs(a.width - b.width) < ROI_EPS &&
+    Math.abs(a.height - b.height) < ROI_EPS
+  );
+}
+
 export interface TracearConfig {
   /** Element the managed <video> is appended to; position it yourself (e.g. relative). */
   container: HTMLElement;
@@ -101,6 +186,20 @@ export interface TracearConfig {
    * the center to the full process size. Homographies/poses stay in
    * full-frame coordinates. */
   roi?: RoiRect;
+  /** Keep the ROI locked onto a tracked target: after every found frame the
+   * ROI is recomputed around the marker's projected quad, so digital zoom
+   * follows the target instead of staying at a fixed rectangle. While the
+   * target is lost the ROI zooms out step by step (back to the full frame)
+   * to re-acquire it. Implies ROI mode; `roi` seeds the initial rectangle
+   * (full frame when omitted). Default false. */
+  roiFollow?: boolean;
+  /** Padding around the followed marker as a fraction of its projected size,
+   * added on every side (default 0.75 → the processed marker spans ~40% of
+   * the process long side). */
+  roiPadding?: number;
+  /** Marker index to follow when `roiFollow` is on. Default: the found
+   * target with the highest quality. */
+  roiFollowIndex?: number;
 }
 
 /**
@@ -224,12 +323,27 @@ export class Tracear {
   private gpuBackend = false;
   private workerModeValue: "single" | "dual" = "single";
   private roiValue: RoiRect | null = null;
+  private roiFollowValue = false;
+  private roiPaddingValue = DEFAULT_ROI_PADDING;
+  private roiFollowIndexValue: number | null = null;
   private lastProcessW = 0;
   private lastProcessH = 0;
 
   private constructor(config: TracearConfig, worker: Worker, markerSizes: [number, number][]) {
     this.config = { maxProcessSize: 640, lostAfterMisses: 8, ...config };
-    this.roiValue = config.roi ?? null;
+    this.roiFollowValue = config.roiFollow === true;
+    if (
+      config.roiPadding !== undefined &&
+      Number.isFinite(config.roiPadding) &&
+      config.roiPadding >= 0
+    ) {
+      this.roiPaddingValue = config.roiPadding;
+    }
+    this.roiFollowIndexValue =
+      config.roiFollowIndex !== undefined && config.roiFollowIndex >= 0
+        ? Math.floor(config.roiFollowIndex)
+        : null;
+    this.roiValue = config.roi ?? (this.roiFollowValue ? { ...FULL_FRAME_ROI } : null);
     if (config.initialFocalRatio !== undefined && Number.isFinite(config.initialFocalRatio) && config.initialFocalRatio > 0) {
       this.focalRatioValue = config.initialFocalRatio;
       this.focalLockedValue = true;
@@ -326,6 +440,7 @@ export class Tracear {
     // Widths align with EXPANDED marker order (packs may hold several
     // markers); the worker consumes them as targets expand, padding with 1.0.
     const widths = config.targetWidthsMeters ?? [];
+    const initialRoi = config.roi ?? (config.roiFollow ? FULL_FRAME_ROI : undefined);
     worker.postMessage(
       {
         type: "init",
@@ -334,7 +449,7 @@ export class Tracear {
         maxTracked: config.maxTracked ?? 0,
         preferGpu: config.preferGpu ?? true,
         dualWorker: config.dualWorker ?? false,
-        ...(config.roi ? { roi: config.roi } : {}),
+        ...(initialRoi ? { roi: initialRoi } : {}),
         ...(config.detectionProcessSize !== undefined
           ? { detectionProcessSize: config.detectionProcessSize }
           : {}),
@@ -520,21 +635,83 @@ export class Tracear {
     return this.roiValue;
   }
 
+  /** True while the ROI is auto-following a tracked target. */
+  get roiFollowing(): boolean {
+    return this.roiFollowValue;
+  }
+
   /** Enable/clear ROI digital zoom at runtime. Coordinates are normalized to
-   * the full processed frame. ROI uses the single-worker wasm path. */
+   * the full processed frame. ROI uses the single-worker wasm path. A manual
+   * ROI disables `roiFollow`; use `setRoiFollow()` to re-enable it. */
   setRoi(roi: RoiRect | null): void {
     if (roi && !validRoi(roi)) {
       throw new RangeError(
         "tracear: ROI must be finite, positive and inside the normalized frame (0..1)",
       );
     }
+    this.roiFollowValue = false;
+    this.applyRoi(roi);
+  }
+
+  /** Follow a tracked target with the ROI (digital zoom auto-follow). When
+   * enabled without a current ROI, the full frame is used as the seed and the
+   * ROI tightens onto the target once it is found. While the target is lost
+   * the ROI zooms out step by step to re-acquire it. `index` selects the
+   * marker to follow (default: the found target with the highest quality). */
+  setRoiFollow(follow: boolean, index?: number): void {
+    if (!follow) {
+      this.roiFollowValue = false;
+      return;
+    }
+    if (index !== undefined) {
+      if (!Number.isFinite(index) || index < 0) {
+        throw new RangeError("tracear: roiFollowIndex must be a finite index >= 0");
+      }
+      this.roiFollowIndexValue = Math.floor(index);
+    }
+    this.roiFollowValue = true;
+    if (!this.roiValue) this.applyRoi({ ...FULL_FRAME_ROI });
+  }
+
+  /** Disable ROI digital zoom (and follow mode). */
+  clearRoi(): void {
+    this.setRoi(null);
+  }
+
+  /** Post an ROI change to the worker and mirror it for `roi`. */
+  private applyRoi(roi: RoiRect | null): void {
     this.roiValue = roi;
     this.worker.postMessage({ type: "setRoi", roi });
   }
 
-  /** Disable ROI digital zoom. */
-  clearRoi(): void {
-    this.setRoi(null);
+  /** Recompute the followed ROI from this frame's found targets. */
+  private updateFollowRoi(msg: ResultMessage, updates: (UpdateEvent | null)[]): void {
+    if (!this.roiFollowValue || !(msg.width > 0 && msg.height > 0)) return;
+    let target: UpdateEvent | null = null;
+    const fixed = this.roiFollowIndexValue;
+    if (fixed !== null) {
+      target = updates[fixed] ?? null;
+    } else {
+      for (const u of updates) {
+        if (u && (!target || u.quality > target.quality)) target = u;
+      }
+    }
+    let next: RoiRect | null;
+    if (target) {
+      next = roiAroundQuad(
+        target.homography,
+        target.markerWidth,
+        target.markerHeight,
+        msg.width,
+        msg.height,
+        this.roiPaddingValue,
+      );
+    } else {
+      // Lost: widen the search window a step at a time instead of freezing
+      // the zoom on the last known position.
+      next = this.roiValue ? growRoi(this.roiValue, ROI_GROW_ON_LOST) : { ...FULL_FRAME_ROI };
+    }
+    if (next && !roiEqual(next, this.roiValue)) this.applyRoi(next);
   }
 
   /**
@@ -751,9 +928,13 @@ export class Tracear {
         });
       }
     }
+    const updates: (UpdateEvent | null)[] = [];
+    const lostNow: boolean[] = [];
     for (let i = 0; i < this.targets.length; i++) {
       const state = this.targets[i];
       const update = this.parseUpdate(msg, i);
+      updates.push(update);
+      lostNow.push(false);
       if (update) {
         if (update.pose) {
           // Instantaneous speed from consecutive RAW poses: responds within
@@ -775,11 +956,6 @@ export class Tracear {
           this.lastPoses[i] = { pose: update.pose, timestamp: msg.timestamp, emaSpeed, emaAngSpeed };
         }
         state.misses = 0;
-        if (!state.found) {
-          state.found = true;
-          this.emitter.emit("targetFound", { index: i });
-        }
-        this.emitter.emit("update", update);
       } else if (state.found) {
         state.misses++;
         if (state.misses >= this.config.lostAfterMisses) {
@@ -787,8 +963,23 @@ export class Tracear {
           state.misses = 0;
           this.lastPoses[i] = null;
           this.renderQuats[i] = null;
-          this.emitter.emit("targetLost", { index: i });
+          lostNow[i] = true;
         }
+      }
+    }
+    // Apply the followed ROI before emitting so listeners observe a `roi`
+    // that matches the frame that produced their update.
+    this.updateFollowRoi(msg, updates);
+    for (let i = 0; i < this.targets.length; i++) {
+      const update = updates[i];
+      if (update) {
+        if (!this.targets[i].found) {
+          this.targets[i].found = true;
+          this.emitter.emit("targetFound", { index: i });
+        }
+        this.emitter.emit("update", update);
+      } else if (lostNow[i]) {
+        this.emitter.emit("targetLost", { index: i });
       }
     }
   }

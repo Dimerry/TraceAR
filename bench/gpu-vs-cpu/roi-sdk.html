@@ -15,6 +15,7 @@ import { compileImage } from "/packages/tracear/dist/compiler.js";
 
 const q = new URLSearchParams(location.search);
 const VER = q.get("ver") || "0.4.4-roi";
+const ONLY = q.get("only") || null;
 const statusEl = document.getElementById("status");
 const tableEl = document.getElementById("out");
 const logEl = document.getElementById("log");
@@ -26,9 +27,13 @@ const HR_W=1920, HR_H=1440;
 function makeScene(marker,targetPx,seed){const c=document.createElement("canvas");c.width=HR_W;c.height=HR_H;const ctx=c.getContext("2d");const rnd=xorshift(seed);ctx.fillStyle="#444";ctx.fillRect(0,0,HR_W,HR_H);for(let i=0;i<300;i++){const s=8+(rnd()%120);ctx.fillStyle=`rgb(${50+rnd()%140},${50+rnd()%140},${50+rnd()%140})`;ctx.fillRect(((rnd()%1000)/1000)*HR_W,((rnd()%1000)/1000)*HR_H,s,s);}const scale=targetPx/marker.width;ctx.save();ctx.translate(HR_W/2,HR_H/2);ctx.rotate(0.08);ctx.scale(scale,scale);ctx.drawImage(marker,-marker.width/2,-marker.height/2);ctx.restore();return c;}
 const fullCanvas=document.createElement("canvas");fullCanvas.width=640;fullCanvas.height=480;
 function drawFull(scene,dx=0,dy=0){const ctx=fullCanvas.getContext("2d");ctx.drawImage(scene,dx,dy,HR_W,HR_H,0,0,640,480);}
+// Moving-target scenes draw the marker directly in process-frame pixels on a
+// static background, so dx/dy are true 640x480 offsets.
+const bg640=(()=>{const c=document.createElement("canvas");c.width=640;c.height=480;const ctx=c.getContext("2d");const rnd=xorshift(31);ctx.fillStyle="#444";ctx.fillRect(0,0,640,480);for(let i=0;i<300;i++){const s=2+(rnd()%40);ctx.fillStyle=`rgb(${50+rnd()%140},${50+rnd()%140},${50+rnd()%140})`;ctx.fillRect(((rnd()%1000)/1000)*640,((rnd()%1000)/1000)*480,s,s);}return c;})();
+function drawMoving(dx,dy,targetPx,hidden){const ctx=fullCanvas.getContext("2d");ctx.drawImage(bg640,0,0);const s=(targetPx/3)/320;ctx.save();ctx.translate(320+dx,240+dy);ctx.rotate(0.08);ctx.scale(s,s);ctx.drawImage(marker,-marker.width/2,-marker.height/2);ctx.restore();if(hidden){ctx.fillStyle="#000";ctx.fillRect(320+dx-120,240+dy-120,240,240);}}
 function median(a){a.sort((x,y)=>x-y);return a[Math.floor(a.length/2)];}
 function quadError(h, expected){const src=[[0,0],[320,0],[320,320],[0,320]];let e=0;for(let i=0;i<4;i++){const [x,y]=src[i];const w=h[6]*x+h[7]*y+h[8];const px=(h[0]*x+h[1]*y+h[2])/w;const py=(h[3]*x+h[4]*y+h[5])/w;e+=Math.hypot(px-expected[i][0],py-expected[i][1]);}return e/4;}
-function expectedQuad(targetPx){const s=(targetPx/3)/320;const c=Math.cos(0.08),sn=Math.sin(0.08);const out=[];for(const [mx,my] of [[0,0],[320,0],[320,320],[0,320]]){const x=(mx-160)*s,y=(my-160)*s;out.push([320+x*c-y*sn,240+x*sn+y*c]);}return out;}
+function expectedQuad(targetPx,dx=0,dy=0){const s=(targetPx/3)/320;const c=Math.cos(0.08),sn=Math.sin(0.08);const out=[];for(const [mx,my] of [[0,0],[320,0],[320,320],[0,320]]){const x=(mx-160)*s,y=(my-160)*s;out.push([320+dx+x*c-y*sn,240+dy+x*sn+y*c]);}return out;}
 async function post(data){try{await fetch("/result",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({kind:"roi-sdk",ver:VER,ua:navigator.userAgent,t:new Date().toISOString(),...data})});}catch(e){}}
 const marker=makeMarkerCanvas(320);
 const {data:markerBytes}=await compileImage(marker);
@@ -46,7 +51,7 @@ const DETECT=[
  {name:"80px ROI2x",scene:"mid",roi:{x:0.25,y:0.25,width:0.5,height:0.5}},
 ];
 const detectResults=[];
-for(const cfg of DETECT){
+for(const cfg of (ONLY&&ONLY!=="detect"&&ONLY!=="all"?[]:DETECT)){
   statusEl.textContent=`detect ${cfg.name}…`;
   drawFull(scenes[cfg.scene]);
   const tracker=await Tracear.create({container,targets:[markerBytes],maxProcessSize:640,maxTracked:1,preferGpu:false,...(cfg.roi?{roi:cfg.roi}:{})});
@@ -86,7 +91,71 @@ const TRACK=[
  {name:"80px ROI2x",scene:"mid",roi:{x:0.25,y:0.25,width:0.5,height:0.5}},
 ];
 const trackResults=[];
-for(const cfg of TRACK){statusEl.textContent=`track ${cfg.name}…`;const r=await track(cfg);trackResults.push(r);log(`track ${cfg.name}: ${JSON.stringify(r)}`);}
-statusEl.textContent="done";await post({detection:detectResults,tracking:trackResults});
+for(const cfg of (ONLY&&ONLY!=="track"&&ONLY!=="all"?[]:TRACK)){statusEl.textContent=`track ${cfg.name}…`;const r=await track(cfg);trackResults.push(r);log(`track ${cfg.name}: ${JSON.stringify(r)}`);}
+
+function wait(ms){return new Promise(r=>setTimeout(r,ms));}
+async function trackFollow(cfg){
+  let tracker=null;let drawing=false;let phase=0;let dx=0,dy=0,motionOn=false,hideStart=null,hideEnd=null;
+  const pump=()=>{if(!drawing)return;
+    if(motionOn){phase+=0.02;dx=Math.sin(phase)*cfg.amp;dy=Math.cos(phase*0.7)*cfg.amp*0.5;}
+    const hidden=cfg.hide&&hideStart!==null&&performance.now()>hideStart&&performance.now()<hideStart+cfg.hideMs;
+    if(cfg.hide&&hideStart!==null&&hideEnd===null&&performance.now()>=hideStart+cfg.hideMs)hideEnd=performance.now();
+    drawMoving(dx,dy,cfg.targetPx,hidden);requestAnimationFrame(pump);};
+  try{
+    drawing=true;currentStream=fullCanvas.captureStream(30);pump();
+    tracker=await Tracear.create({container,targets:[markerBytes],maxProcessSize:640,maxTracked:1,preferGpu:false,...(cfg.roi?{roi:cfg.roi}:{}),...(cfg.follow?{roiFollow:true}:{})});
+    const t0=performance.now();let acquire=null;const samples=[];let lost=0;
+    const frames=[],lostTimes=[],foundTimes=[];let debugHide=null;
+    tracker.on("targetFound",()=>{const t=performance.now()-t0;foundTimes.push(t);if(acquire===null)acquire=t;});
+    tracker.on("targetLost",()=>{lost++;lostTimes.push(performance.now()-t0);});
+    tracker.on("frameProcessed",()=>{const t=performance.now()-t0;if(acquire!==null)frames.push({t,dx,dy});});
+    tracker.on("update",(e)=>samples.push({t:performance.now()-t0,dx,dy,tracking:e.tracking,quality:e.quality,roi:tracker.roi?{...tracker.roi}:null}));
+    await tracker.start();
+    const deadline=performance.now()+5000;while(acquire===null&&performance.now()<deadline)await new Promise(r=>requestAnimationFrame(r));
+    if(acquire===null)return {name:cfg.name,acquireMs:null,error:"not acquired"};
+    motionOn=true;
+    await wait(cfg.moveMs??1500);
+    let recoverMs=null,dropped=null;
+    if(cfg.hide){
+      const hideStartT=performance.now()-t0;hideStart=performance.now();
+      const until=performance.now()+cfg.hideMs+3000;
+      while(performance.now()<until){
+        if(hideEnd===null){await wait(30);continue;}
+        const hideEndT=hideEnd-t0;
+        const lj=lostTimes.find(t=>t>hideStartT);
+        const fj=lj===undefined?undefined:foundTimes.find(t=>t>Math.max(lj,hideEndT));
+        if(fj!==undefined){recoverMs=fj-hideEndT;dropped=lostTimes.filter(t=>t>hideStartT&&t<hideEndT).length;debugHide={hideStartT,hideEndT,lj,fj};break;}
+        await wait(30);
+      }
+    }
+    drawing=false;
+    const framesAt=frames.filter(f=>f.t>=acquire);
+    const found=samples.filter(s=>s.t>=acquire);
+    const tracked=found.filter(s=>s.tracking);
+    const farFrames=framesAt.filter(f=>Math.abs(f.dx)>170);
+    const farTracked=tracked.filter(s=>Math.abs(s.dx)>170);
+    const rois=found.map(s=>s.roi).filter(Boolean);
+    const pct=(a,b)=>b?+(Math.min(1,a/b)).toFixed(3):null;
+    return {name:cfg.name,acquireMs:acquire,frames:framesAt.length,found:found.length,foundPct:pct(found.length,framesAt.length),
+      trackedPct:pct(tracked.length,framesAt.length),farFrames:farFrames.length,farTracked:farTracked.length,
+      farPct:pct(farTracked.length,farFrames.length),lost,
+      recoverMs:recoverMs===null?null:Math.round(recoverMs),missedFrames:dropped,
+      roiMin:rois.length?+Math.min(...rois.map(r=>r.width)).toFixed(3):null,
+      roiMax:rois.length?+Math.max(...rois.map(r=>r.width)).toFixed(3):null,
+      movingPx:cfg.amp,
+      debug:debugHide?{...debugHide,lostTimes,foundTimes}:undefined};
+  }catch(e){return {name:cfg.name,error:String(e.message??e)};}
+  finally{drawing=false;tracker?.dispose();}
+}
+const FOLLOW=[
+ {name:"40px fixed 4x (moving)",scene:"small",targetPx:120,roi:{x:0.375,y:0.375,width:0.25,height:0.25},follow:false,amp:220,moveMs:4000},
+ {name:"40px follow (moving)",scene:"small",targetPx:120,roi:{x:0.375,y:0.375,width:0.25,height:0.25},follow:true,amp:220,moveMs:4000},
+ {name:"80px fixed 2x (moving)",scene:"mid",targetPx:240,roi:{x:0.25,y:0.25,width:0.5,height:0.5},follow:false,amp:220,moveMs:4000},
+ {name:"80px follow (moving)",scene:"mid",targetPx:240,roi:{x:0.25,y:0.25,width:0.5,height:0.5},follow:true,amp:220,moveMs:4000},
+ {name:"160px follow (occlusion recovery)",scene:"mid",targetPx:480,roi:{x:0.25,y:0.25,width:0.5,height:0.5},follow:true,amp:0,hide:500,hideMs:500,moveMs:600},
+];
+const followResults=[];
+for(const cfg of FOLLOW.filter(c=>!ONLY||ONLY==="follow"||ONLY==="all"||c.name.includes(ONLY))){statusEl.textContent=`follow ${cfg.name}…`;const r=await trackFollow(cfg);followResults.push(r);log(`follow ${cfg.name}: ${JSON.stringify(r)}`);}
+statusEl.textContent="done";await post({detection:detectResults,tracking:trackResults,follow:followResults});
 </script>
 </body></html>
