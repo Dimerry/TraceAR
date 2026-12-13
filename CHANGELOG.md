@@ -5,6 +5,41 @@ All notable changes to `@tracear/sdk` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6-photon.1] — 2026-12-13
+
+### Added
+
+- **Dual worker + detection-side WebGPU.** `preferGpu` now also applies in
+  two-worker mode: the detection worker owns the WebGPU matcher and the
+  stateless detector splits feature extraction (`detect_begin_*`) from
+  matching + RANSAC (`detect_end` / `detect_end_cpu`). Core APIs:
+  `Pipeline::detect_begin/detect_end/detect_end_cpu/detect_cancel`; wasm
+  `Detector` equivalents. The GPU matcher is extracted into
+  `gpu-matcher.ts`, shared with the single-worker path. `Tracear.backend`
+  reports `webgpu` in dual mode once the detector is ready; any GPU failure
+  disables the matcher and falls back to wasm without dropping frames.
+- Bench page `bench/gpu-vs-cpu/dual-gpu.html`.
+
+### Changed
+
+- `dualWorker` no longer turns WebGPU off; the detection worker initializes
+  it (the tracking worker stays wasm-only in dual mode).
+- ROI remains a single-worker wasm mode: ROI and dual/GPU are intentionally
+  not combined.
+
+### Performance
+
+Redmi K20 Pro, Android 17, Chrome 151, `detectionProcessSize=640`, hidden
+targets (detection every frame), median over 24 detection jobs:
+
+| markers | dual + wasm | dual + WebGPU | tracking frame |
+|---|---:|---:|---:|
+| 8 | 92.5 ms | **69.6 ms** | 5.8 / 7.5 ms |
+| 16 | 169.1 ms | **109.7 ms** | 5.6 / 6.1 ms |
+
+Visible-marker acquisition with dual + GPU: 272 ms. Matcher parity
+(`matcher-parity.html`, Q=64/128/256): 0 mismatches.
+
 ## [0.4.5-photon.1] — 2026-12-13
 
 ### Added
@@ -283,6 +318,7 @@ Initial release.
 - ~95 KB gzipped including the WASM binary.
 
 [Unreleased]: https://github.com/CagKebabi/TraceAR/compare/v0.2.1...HEAD
+[0.4.6-photon.1]: https://github.com/Dimerry/TraceAR/releases/tag/v0.4.6-photon.1
 [0.4.5-photon.1]: https://github.com/Dimerry/TraceAR/releases/tag/v0.4.5-photon.1
 [0.4.4-photon.1]: https://github.com/Dimerry/TraceAR/releases/tag/v0.4.4-photon.1
 [0.2.1]: https://github.com/CagKebabi/TraceAR/releases/tag/v0.2.1

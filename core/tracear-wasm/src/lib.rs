@@ -824,6 +824,159 @@ impl Detector {
         };
         Ok(self.detect_gray(&gray, attempts))
     }
+
+    /// Phase A of a split detection frame: extract features once. Pair with
+    /// `detect_end` (external/GPU matches) or `detect_end_cpu`.
+    pub fn detect_begin_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        attempts: &[u32],
+    ) -> Result<(), JsValue> {
+        let gray = rgba_to_gray(rgba, width as usize, height as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        self.detect_begin_gray(&gray, attempts);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn detect_begin_rgba_scaled(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        out_width: u32,
+        out_height: u32,
+        attempts: &[u32],
+    ) -> Result<(), JsValue> {
+        if out_width == 0 || out_height == 0 {
+            return Err(JsValue::from_str("detect_begin_rgba_scaled: zero output dimension"));
+        }
+        let gray = rgba_to_gray(rgba, width as usize, height as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let gray = if gray.w == out_width as usize && gray.h == out_height as usize {
+            gray
+        } else {
+            gray.resize_area(out_width as usize, out_height as usize)
+        };
+        self.detect_begin_gray(&gray, attempts);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn detect_begin_yplane(
+        &mut self,
+        y: &[u8],
+        stride: u32,
+        width: u32,
+        height: u32,
+        out_width: u32,
+        out_height: u32,
+        attempts: &[u32],
+    ) -> Result<(), JsValue> {
+        if out_width == 0 || out_height == 0 {
+            return Err(JsValue::from_str("detect_begin_yplane: zero output dimension"));
+        }
+        let gray = gray_from_y_plane(y, stride as usize, width as usize, height as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let gray = if gray.w == out_width as usize && gray.h == out_height as usize {
+            gray
+        } else {
+            gray.resize_area(out_width as usize, out_height as usize)
+        };
+        self.detect_begin_gray(&gray, attempts);
+        Ok(())
+    }
+
+    fn detect_begin_gray(&mut self, gray: &GrayImage, attempts: &[u32]) {
+        let attempts: Vec<usize> = attempts.iter().map(|&i| i as usize).collect();
+        self.pipeline.detect_begin(gray, &attempts);
+    }
+
+    /// Drop the pending detection half-frame (external matcher failed).
+    pub fn detect_cancel(&mut self) {
+        self.pipeline.detect_cancel();
+    }
+
+    /// Descriptors of the pending detection frame, 8 u32 words each.
+    pub fn pending_descriptors(&self) -> Vec<u32> {
+        match self.pipeline.detect_pending_features() {
+            Some(f) => {
+                let mut out = Vec::with_capacity(f.descriptors.len() * 8);
+                for d in &f.descriptors {
+                    out.extend_from_slice(&descriptor_words(d));
+                }
+                out
+            }
+            None => Vec::new(),
+        }
+    }
+
+    pub fn pending_attempts(&self) -> Vec<u32> {
+        self.pipeline.detect_pending_attempts().iter().map(|&i| i as u32).collect()
+    }
+
+    pub fn pending_train_counts(&self) -> Vec<u32> {
+        self.pipeline
+            .detect_pending_attempts()
+            .iter()
+            .map(|&i| self.pipeline.marker(i).map(|m| m.descriptors.len() as u32).unwrap_or(0))
+            .collect()
+    }
+
+    pub fn marker_descriptors(&self, index: u32) -> Vec<u32> {
+        match self.pipeline.marker(index as usize) {
+            Some(m) => {
+                let mut out = Vec::with_capacity(m.descriptors.len() * 8);
+                for d in &m.descriptors {
+                    out.extend_from_slice(&descriptor_words(d));
+                }
+                out
+            }
+            None => Vec::new(),
+        }
+    }
+
+    pub fn marker_positions(&self, index: u32) -> Vec<f32> {
+        match self.pipeline.marker(index as usize) {
+            Some(m) => {
+                let mut out = Vec::with_capacity(m.positions.len() * 2);
+                for &(x, y) in &m.positions {
+                    out.push(x);
+                    out.push(y);
+                }
+                out
+            }
+            None => Vec::new(),
+        }
+    }
+
+    pub fn detector_params(&self) -> Vec<f64> {
+        let c = &self.pipeline.detector_config;
+        vec![c.match_max_dist as f64, c.match_ratio as f64, c.second_dist_px as f64]
+    }
+
+    /// Phase B with externally computed matches `[marker, query, train, distance]`.
+    pub fn detect_end(&mut self, records: &[u32]) -> Vec<f64> {
+        let (chunks, _) = records.as_chunks::<4>();
+        let recs: Vec<MatchRecord> = chunks
+            .iter()
+            .map(|c| MatchRecord { marker: c[0], query: c[1], train: c[2], distance: c[3] })
+            .collect();
+        let results = self.pipeline.detect_end(&recs);
+        let mut out = Vec::with_capacity(results.len() * DETECTION_STRIDE);
+        encode_detections(&results, &mut out);
+        out
+    }
+
+    /// Phase B with in-engine matching (CPU fallback for the split path).
+    pub fn detect_end_cpu(&mut self) -> Vec<f64> {
+        let results = self.pipeline.detect_end_cpu();
+        let mut out = Vec::with_capacity(results.len() * DETECTION_STRIDE);
+        encode_detections(&results, &mut out);
+        out
+    }
 }
 
 /// Compile an RGBA image into `.tracear` marker bytes.

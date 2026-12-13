@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TraceAR · dual worker + detector GPU</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; }
+  table { border-collapse: collapse; margin-top: 12px; }
+  th, td { border: 1px solid #ccc; padding: 4px 10px; text-align: right; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+</style>
+</head>
+<body>
+<h1>Dual worker · detection-side WebGPU vs wasm</h1>
+<p>
+  Two-worker mode with hidden targets: every frame schedules detection, so the
+  detection worker runs continuously. Compares the WebGPU Hamming matcher in
+  the detection worker against its wasm fallback. Tracking frames stay in the
+  other worker, so only detector latency changes.
+</p>
+<p id="status">running…</p>
+<table id="out">
+  <thead><tr>
+    <th>config</th><th>backend / mode</th><th>jobs</th><th>det min</th><th>det median</th>
+    <th>track median</th><th>acquire</th>
+  </tr></thead>
+  <tbody></tbody>
+</table>
+<script type="module">
+import { Tracear } from "/packages/tracear/dist/index.js";
+import { compileImage } from "/packages/tracear/dist/compiler.js";
+
+const JOBS_PER_RUN = 12;
+const ROUNDS = 2;
+const CONFIGS = [
+  { markers: 8, gpu: false },
+  { markers: 8, gpu: true },
+  { markers: 16, gpu: false },
+  { markers: 16, gpu: true },
+];
+
+const statusEl = document.getElementById("status");
+const tbody = document.querySelector("#out tbody");
+
+function xorshift(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5; s >>>= 0;
+    return s;
+  };
+}
+
+function makeMarkerCanvas(size, seed = 7) {
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const ctx = c.getContext("2d");
+  const rnd = xorshift(seed);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, size, size);
+  for (let i = 0; i < 160; i++) {
+    const s = size * (0.01 + ((rnd() % 1000) / 1000) * 0.12);
+    const x = ((rnd() % 1000) / 1000) * (size - s);
+    const y = ((rnd() % 1000) / 1000) * (size - s);
+    ctx.fillStyle = `rgb(${rnd() % 256},${rnd() % 256},${rnd() % 256})`;
+    const kind = rnd() % 3;
+    if (kind === 0) ctx.fillRect(x, y, s, s);
+    else if (kind === 1) { ctx.beginPath(); ctx.arc(x + s / 2, y + s / 2, s / 2, 0, Math.PI * 2); ctx.fill(); }
+    else { ctx.beginPath(); ctx.moveTo(x, y + s); ctx.lineTo(x + s / 2, y); ctx.lineTo(x + s, y + s); ctx.closePath(); ctx.fill(); }
+  }
+  return c;
+}
+
+function drawScene(ctx, marker, w, h, visible, rnd) {
+  ctx.fillStyle = "#444";
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < 120; i++) {
+    const s = 5 + (rnd() % 60);
+    ctx.fillStyle = `rgb(${60 + rnd() % 120},${60 + rnd() % 120},${60 + rnd() % 120})`;
+    ctx.fillRect(((rnd() % 1000) / 1000) * w, ((rnd() % 1000) / 1000) * h, s, s);
+  }
+  if (!visible) return;
+  const scale = (w * 0.45) / marker.width;
+  ctx.save();
+  ctx.translate(w / 2, h / 2);
+  ctx.rotate(((rnd() % 1000) / 1000 - 0.5) * 0.4);
+  ctx.scale(scale, scale);
+  ctx.drawImage(marker, -marker.width / 2, -marker.height / 2);
+  ctx.restore();
+}
+
+function stats(a) {
+  if (!a.length) return { n: 0, min: NaN, median: NaN };
+  const s = [...a].sort((x, y) => x - y);
+  return { n: s.length, min: s[0], median: s[Math.floor(s.length / 2)] };
+}
+
+async function post(kind, data) {
+  try {
+    await fetch("/result", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind, ua: navigator.userAgent, t: new Date().toISOString(), ...data }),
+    });
+  } catch (e) { /* offline */ }
+}
+
+const container = document.createElement("div");
+document.body.appendChild(container);
+const marker = makeMarkerCanvas(512);
+const { data: markerBytes } = await compileImage(marker);
+
+const W = 640, H = 480;
+const canvas = document.createElement("canvas");
+canvas.width = W;
+canvas.height = H;
+const ctx = canvas.getContext("2d");
+let currentStream = null;
+navigator.mediaDevices.getUserMedia = async () => currentStream;
+
+async function run(cfg, visible) {
+  const rnd = xorshift(0xbeef);
+  let tracker = null;
+  let drawing = true;
+  const pump = () => {
+    if (!drawing) return;
+    drawScene(ctx, marker, W, H, visible, rnd);
+    requestAnimationFrame(pump);
+  };
+  try {
+    currentStream = canvas.captureStream(30);
+    pump();
+    tracker = await Tracear.create({
+      container,
+      targets: Array.from({ length: cfg.markers }, () => markerBytes),
+      maxProcessSize: 640,
+      detectionProcessSize: 640,
+      dualWorker: true,
+      preferGpu: cfg.gpu,
+      maxTracked: cfg.markers,
+      maxDetectPerFrame: cfg.markers,
+      priorityAttempts: 0,
+    });
+    await tracker.start();
+    // Wait for the detection worker to come up before measuring.
+    const readyDeadline = performance.now() + 3000;
+    while (tracker.workerMode !== "dual" && performance.now() < readyDeadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const detMs = [];
+    const frameMs = [];
+    let acquired = null;
+    const t0 = performance.now();
+    const offDet = tracker.on("detectionProcessed", (e) => detMs.push(e.ms));
+    const offFrame = tracker.on("frameProcessed", (e) => frameMs.push(e.ms));
+    const offFound = tracker.on("targetFound", () => { if (acquired === null) acquired = performance.now() - t0; });
+    const deadline = performance.now() + (visible ? 4000 : 12000);
+    while (detMs.length < JOBS_PER_RUN && performance.now() < deadline) {
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    drawing = false;
+    offDet(); offFrame(); offFound();
+    return {
+      backend: tracker.backend,
+      mode: tracker.workerMode,
+      detMs,
+      frameMs,
+      acquired,
+    };
+  } catch (e) {
+    return { error: String(e.message ?? e), detMs: [], frameMs: [] };
+  } finally {
+    drawing = false;
+    tracker?.dispose();
+  }
+}
+
+const acc = CONFIGS.map(() => ({ det: [], track: [], backend: "?", mode: "?", acquired: null }));
+const errors = [];
+for (let round = 0; round < ROUNDS; round++) {
+  const order = round % 2 === 0 ? CONFIGS.map((_, i) => i) : CONFIGS.map((_, i) => CONFIGS.length - 1 - i);
+  for (const ci of order) {
+    const cfg = CONFIGS[ci];
+    statusEl.textContent = `round ${round + 1}/${ROUNDS} · ${cfg.markers} markers · ${cfg.gpu ? "webgpu" : "wasm"}…`;
+    const r = await run(cfg, false);
+    acc[ci].backend = r.backend ?? "?";
+    acc[ci].mode = r.mode ?? "?";
+    if (r.error) errors.push({ cfg, error: r.error });
+    acc[ci].det.push(...(r.detMs ?? []));
+    acc[ci].track.push(...(r.frameMs ?? []));
+  }
+}
+
+// One acquisition check with a visible marker (GPU config).
+statusEl.textContent = "acquisition check…";
+const acq = await run({ markers: 8, gpu: true }, true);
+
+const summary = CONFIGS.map((cfg, ci) => {
+  const det = stats(acc[ci].det);
+  const track = stats(acc[ci].track);
+  const tr = document.createElement("tr");
+  for (const txt of [
+    `${cfg.markers} markers · ${cfg.gpu ? "dual+gpu" : "dual+cpu"}`,
+    `${acc[ci].backend} / ${acc[ci].mode}`,
+    det.n,
+    Number.isFinite(det.min) ? det.min.toFixed(2) : "-",
+    Number.isFinite(det.median) ? det.median.toFixed(2) : "-",
+    Number.isFinite(track.median) ? track.median.toFixed(2) : "-",
+    "-",
+  ]) {
+    const td = document.createElement("td");
+    td.textContent = String(txt);
+    tr.appendChild(td);
+  }
+  tbody.appendChild(tr);
+  return {
+    markers: cfg.markers,
+    gpu: cfg.gpu,
+    backend: acc[ci].backend,
+    mode: acc[ci].mode,
+    detMin: det.min,
+    detMedian: det.median,
+    detJobs: det.n,
+    trackMedian: track.median,
+  };
+});
+const acqRow = document.createElement("tr");
+for (const txt of [
+  "acquisition (dual+gpu, visible)",
+  `${acq.backend} / ${acq.mode}`,
+  acq.detMs.length,
+  Number.isFinite(stats(acq.detMs).min) ? stats(acq.detMs).min.toFixed(2) : "-",
+  Number.isFinite(stats(acq.detMs).median) ? stats(acq.detMs).median.toFixed(2) : "-",
+  Number.isFinite(stats(acq.frameMs).median) ? stats(acq.frameMs).median.toFixed(2) : "-",
+  acq.acquired === null ? "none" : `${acq.acquired.toFixed(0)} ms`,
+]) {
+  const td = document.createElement("td");
+  td.textContent = String(txt);
+  acqRow.appendChild(td);
+}
+tbody.appendChild(acqRow);
+
+statusEl.textContent = "done";
+await post("dual-gpu", {
+  rounds: ROUNDS,
+  jobsPerRun: JOBS_PER_RUN,
+  summary,
+  acquisition: { backend: acq.backend, mode: acq.mode, acquiredMs: acq.acquired },
+  errors,
+});
+</script>
+</body>
+</html>

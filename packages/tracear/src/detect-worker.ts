@@ -5,13 +5,22 @@
  * frame plus the marker indices its scheduler picked; this worker runs
  * feature extraction + matching + RANSAC and returns raw detections. It never
  * tracks, filters, or arbitrates duplicates.
+ *
+ * Matching runs on WebGPU when available (the same WGSL kernel as the
+ * single-worker path); `detect_begin_*` extracts features once, the GPU
+ * matcher produces candidate matches, and `detect_end` runs the RANSAC tail
+ * in wasm. Any GPU failure falls back to the CPU path for that frame and all
+ * following frames.
  */
 import init, { Detector } from "./wasm/tracear_wasm.js";
+import { GpuMatcher, type GpuFrameSource } from "./gpu-matcher.js";
 
 interface InitMessage {
   type: "init";
   markers: ArrayBuffer[];
   maxProcessSize: number;
+  /** Try the WebGPU matcher (default true). */
+  preferGpu?: boolean;
 }
 interface DetectMessage {
   type: "detect";
@@ -35,6 +44,7 @@ interface ResetMessage {
 
 interface ReadyMessage {
   type: "ready";
+  gpu: boolean;
 }
 interface ResultMessage {
   type: "detections";
@@ -51,14 +61,30 @@ interface ErrorMessage {
   type: "error";
   message: string;
 }
+interface GpuFallbackMessage {
+  type: "gpuFallback";
+  message: string;
+}
 
-const post = (msg: ReadyMessage | ResultMessage | ErrorMessage, transfer: Transferable[] = []) =>
-  (self as unknown as Worker).postMessage(msg, transfer);
+const post = (
+  msg: ReadyMessage | ResultMessage | ErrorMessage | GpuFallbackMessage,
+  transfer: Transferable[] = [],
+) => (self as unknown as Worker).postMessage(msg, transfer);
 
 let detector: Detector | null = null;
+let gpu: GpuMatcher | null = null;
 let ready = false;
 let busy = false;
 let pending: DetectMessage | null = null;
+
+/** Adapter from the stateless Detector to the shared GPU matcher. */
+const detectorSource: GpuFrameSource = {
+  pendingAttempts: () => detector!.pending_attempts(),
+  pendingDescriptors: () => detector!.pending_descriptors(),
+  markerDescriptors: (i) => detector!.marker_descriptors(i),
+  markerPositions: (i) => detector!.marker_positions(i),
+  detectorParams: () => detector!.detector_params(),
+};
 
 function closePending(msg: DetectMessage | null) {
   if (!msg) return;
@@ -67,6 +93,60 @@ function closePending(msg: DetectMessage | null) {
   } catch {
     /* already closed */
   }
+}
+
+/** Drop the GPU matcher after a failure and stay on the wasm path. */
+function disableGpu(error: unknown) {
+  gpu?.destroy();
+  gpu = null;
+  detector?.detect_cancel();
+  post({
+    type: "gpuFallback",
+    message: error instanceof Error ? error.message : String(error),
+  });
+}
+
+async function detectY(
+  y: Uint8Array,
+  stride: number,
+  width: number,
+  height: number,
+  outWidth: number,
+  outHeight: number,
+  attempts: Uint32Array,
+): Promise<Float64Array> {
+  const matcher = gpu;
+  if (matcher) {
+    try {
+      detector!.detect_begin_yplane(y, stride, width, height, outWidth, outHeight, attempts);
+      const records = await matcher.match(detectorSource);
+      return detector!.detect_end(records);
+    } catch (e) {
+      disableGpu(e);
+    }
+  }
+  return detector!.detect_yplane(y, stride, width, height, outWidth, outHeight, attempts);
+}
+
+async function detectRgba(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  outWidth: number,
+  outHeight: number,
+  attempts: Uint32Array,
+): Promise<Float64Array> {
+  const matcher = gpu;
+  if (matcher) {
+    try {
+      detector!.detect_begin_rgba_scaled(rgba, width, height, outWidth, outHeight, attempts);
+      const records = await matcher.match(detectorSource);
+      return detector!.detect_end(records);
+    } catch (e) {
+      disableGpu(e);
+    }
+  }
+  return detector!.detect_rgba_scaled(rgba, width, height, outWidth, outHeight, attempts);
 }
 
 async function run(msg: DetectMessage): Promise<void> {
@@ -99,7 +179,7 @@ async function run(msg: DetectMessage): Promise<void> {
       const layout = await frame.copyTo(buf, { rect });
       frame.close();
       const y = buf.subarray(layout[0].offset);
-      records = detector.detect_yplane(
+      records = await detectY(
         y,
         layout[0].stride,
         rect.width,
@@ -109,7 +189,7 @@ async function run(msg: DetectMessage): Promise<void> {
         msg.attempts,
       );
     } else if (msg.buf) {
-      records = detector.detect_rgba_scaled(
+      records = await detectRgba(
         new Uint8Array(msg.buf),
         msg.width ?? 0,
         msg.height ?? 0,
@@ -159,8 +239,14 @@ self.onmessage = async (ev: MessageEvent<InitMessage | DetectMessage | ResetMess
       for (const marker of msg.markers) {
         detector.add_markers(new Uint8Array(marker));
       }
+      if (msg.preferGpu !== false) {
+        gpu = await GpuMatcher.create((message) => {
+          if (gpu) gpu = null;
+          post({ type: "gpuFallback", message });
+        });
+      }
       ready = true;
-      post({ type: "ready" });
+      post({ type: "ready", gpu: !!gpu });
     } catch (e) {
       post({ type: "error", message: e instanceof Error ? e.message : String(e) });
     }

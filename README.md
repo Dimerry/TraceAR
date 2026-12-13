@@ -2,7 +2,7 @@
 
 TraceAR 是一个面向移动端的**平面图像目标跟踪引擎**：把一张已知图片（海报、包装、卡片等）离线编译/服务器预编译成 `.tracear` 标记文件，运行时用摄像头识别它，并持续输出经过滤波的 6DoF 位姿，供 3D 内容挂载。
 
-核心是用 Rust 写的纯计算内核，编译到 WebAssembly 后由 TypeScript SDK 在 Web Worker 中驱动；检测阶段的描述子匹配可选地在 WebGPU compute shader 上运行（wasm 自动回退）。同一份内核也可编译为原生库供移动端使用。本仓库是 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR)（MIT）的维护分支，从上游 `0.2.1` 分出，只保留引擎内核与薄封装层。当前版本 `0.4.5-photon.1`。
+核心是用 Rust 写的纯计算内核，编译到 WebAssembly 后由 TypeScript SDK 在 Web Worker 中驱动；检测阶段的描述子匹配可选地在 WebGPU compute shader 上运行（wasm 自动回退）。同一份内核也可编译为原生库供移动端使用。本仓库是 [CagKebabi/TraceAR](https://github.com/CagKebabi/TraceAR)（MIT）的维护分支，从上游 `0.2.1` 分出，只保留引擎内核与薄封装层。当前版本 `0.4.6-photon.1`。
 
 > 上游自 2026-08 起未再更新，本分支是持续维护的一条线。所有本地改动都在源码中带 `[Photon patch: ...]` 注释，并记入 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -172,6 +172,9 @@ tracker.on("frameProcessed", ({ ms }) => { /* 每帧 worker 耗时，含未命�
 
 - 无 WebGPU（旧 Android / iOS < 26）或 shader 失败时自动回退 wasm，并且**同一帧不会丢失**；`detectImage()` 一次性检测仍走 wasm。
 - 实测（Honor WIN / Adreno / Chrome 158）：WGSL 与 CPU 参考实现逐位一致；匹配阶段在高比较量下快 20–50×（50 个 512px 目标约 9750 万次比较，GPU 47 ms）；整帧检测端到端提升约 1.4–1.7×（取多次交错运行的最小值），跟踪路径无收益。
+- **双 worker 模式下 GPU 同样可用**：`dualWorker: true` 时检测 worker 自己初始化 WebGPU matcher（跟踪 worker 保持 wasm），匹配与 RANSAC 都在检测 worker 内完成；`tracker.backend` 会在检测 worker 就绪后变为 `"webgpu"`。GPU 失败只影响检测，跟踪帧不受影响。
+- K20 Pro（Android 17 / Chrome 151，`detectionProcessSize: 640`，隐藏目标强制每帧检测，24 次检测中位）：8 个 marker **92.5 → 69.6 ms**，16 个 marker **169.1 → 109.7 ms**；跟踪帧保持 6–8 ms。可见目标采集 272 ms。
+- 注意：ROI 数字变焦仍走单 worker wasm，和双 worker / GPU 互斥（小目标和大规模多目标分别优化，不叠加）。
 
 ### ROI 数字变焦（小目标 / 远距离）
 

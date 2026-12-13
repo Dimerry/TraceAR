@@ -14,6 +14,7 @@ import type {
   FallbackMessage,
   FocalRatioMessage,
   GpuFallbackMessage,
+  BackendMessage,
   WorkerModeMessage,
   DetectionProcessedMessage,
   DetectionFallbackMessage,
@@ -365,6 +366,7 @@ export class Tracear {
         | FallbackMessage
         | FocalRatioMessage
         | GpuFallbackMessage
+        | BackendMessage
         | WorkerModeMessage
         | DetectionProcessedMessage
         | DetectionFallbackMessage
@@ -389,6 +391,8 @@ export class Tracear {
       } else if (ev.data.type === "gpuFallback") {
         this.gpuBackend = false;
         this.emitter.emit("gpuFallback", { message: ev.data.message });
+      } else if (ev.data.type === "backend") {
+        this.gpuBackend = ev.data.gpu;
       } else if (ev.data.type === "workerMode") {
         this.workerModeValue = ev.data.mode;
       } else if (ev.data.type === "detectionProcessed") {
